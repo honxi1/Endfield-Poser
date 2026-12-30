@@ -111,6 +111,26 @@ static bool ClothBoneSolverAccess(void *manager,uintptr_t &access,int &length,vo
   getItem=ClothMethod(c,"get_Item","UnityEngine.Transform","System.Int32");
   return getItem && ClothValue(ClothMethod(c,"get_length","System.Int32"),&access,length) && length>0 && length<=8192;
 }
+// Resolve only colliders owned by this candidate or its verified layer partner.
+// Calf supplements are separate from the original/fitted-body lists.
+// Every installed collider must reach this map.
+static ClothRef ClothBoneSolverColliderRef(const ClothBoneRuntime &b,void *c) {
+  if(!c)return {};
+  ClothRef ref{};
+  for(size_t k=0;k<b.colliders.size();++k)
+    if(ClothTarget(b.colliders[k])==c && k<b.colliderTransforms.size()) ref=b.colliderTransforms[k];
+  for(const auto &extra:b.additionalColliders) if(ClothTarget(extra.ref)==c) ref=extra.transform;
+  for(const auto &calf:b.calfColliders)if(ClothTarget(calf.collider)==c)ref=calf.transform;
+  if(b.local.bodyCreated && ClothTarget(b.local.bodyCollider)==c) ref=b.local.bodyTransform;
+  for(const auto &r:b.local.fittedBody)if(ClothTarget(r.collider)==c)ref=r.transform;
+  for(const auto &side:b.local.side.shapes) if(ClothTarget(side.collider)==c) ref=side.transform;
+  if(b.contactConsumer>=0&&b.contactConsumer<s_clothBoneCount) {
+    const auto &consumer=s_clothBoneSlots[b.contactConsumer];
+    if(!ClothBonePair(b,consumer))return {};
+    for(const auto &side:consumer.local.side.shapes)if(ClothTarget(side.collider)==c)ref=side.transform;
+  }
+  return ref;
+}
 static bool ClothBoneSolverBind(int slot,void *manager,uintptr_t &access,void *&getItem,
                                 void *&teamBox,ClothInputSample &input) {
   auto &b=s_clothBoneSlots[slot];auto &s=s_clothBoneSolver[slot];auto &v=s.binding;
@@ -148,19 +168,13 @@ static bool ClothBoneSolverBind(int slot,void *manager,uintptr_t &access,void *&
     void *c=nullptr,*a[]{&n};if(!ClothInvoke(get,list,a,c)) return false;
     if(!c) { ++v.emptyColliderSlots;continue; }
     if(v.count>=ClothContactColliders) return false;
-    ClothRef ref{};
-    for(size_t k=0;k<b.colliders.size();++k)
-      if(ClothTarget(b.colliders[k])==c && k<b.colliderTransforms.size()) ref=b.colliderTransforms[k];
-    for(const auto &extra:b.additionalColliders) if(ClothTarget(extra.ref)==c) ref=extra.transform;
-    if(b.local.bodyCreated && ClothTarget(b.local.bodyCollider)==c) ref=b.local.bodyTransform;
-    for(const auto &r:b.local.fittedBody)if(ClothTarget(r.collider)==c)ref=r.transform;
-    for(const auto &side:b.local.side.shapes) if(ClothTarget(side.collider)==c) ref=side.transform;
-    if(b.contactConsumer>=0&&b.contactConsumer<s_clothBoneCount) {
-      const auto &consumer=s_clothBoneSlots[b.contactConsumer];
-      if(!ClothBonePair(b,consumer))return false;
-      for(const auto &side:consumer.local.side.shapes)if(ClothTarget(side.collider)==c)ref=side.transform;
+    const auto ref=ClothBoneSolverColliderRef(b,c);
+    auto t=ClothTarget(ref);if(!t || CollisionTransform(c)!=t || !ClothAnchorUnderOwner(t)) {
+      char name[128]{};CollisionName(CollisionTransform(c),name,sizeof(name));
+      Log("[CLOTH-BONE-SOLVER-MAP] component=%s team=%d listSlot=%d transform=%s retainedHandle=%u reason=collider-transform-not-retained-or-replaced",
+          b.profile?b.profile->component:"unknown",id,n,name,ref.handle);
+      return false;
     }
-    auto t=ClothTarget(ref);if(!t || CollisionTransform(c)!=t || !ClothAnchorUnderOwner(t)) return false;
     int index=chunk.start+n,actualId=0;int16_t ownerTeam=0;void *actual=nullptr,*ia[]{&index};
     if(!ClothInvoke(getItem,&access,ia,actual) || actual!=t ||
         !ClothValue(s_clothUnity.instance,actual,actualId) || actualId!=ref.id.instance ||
@@ -592,6 +606,8 @@ static bool ClothBoneColliderWorkPending(ClothBoneLocalState &local,const ClothC
       !std::isfinite(sample.simulateWeight) || sample.simulateWeight<=0 ||
       !std::isfinite(sample.lodWeight) || sample.lodWeight<=0 || !sample.validMask || !sample.enableMask)return false;
   std::array<std::array<int,2>,ClothContactColliders> filled{};
+  std::vector<std::array<int,6>> identities;
+  std::vector<std::array<float,6>> geometry;
   for(int n=0;n<sample.colliders;++n) {
     const auto &c=sample.shapes[n];
     if(!c.id || !c.transform || (c.flags&(sample.validMask|sample.enableMask))!=(sample.validMask|sample.enableMask))return false;
@@ -599,21 +615,37 @@ static bool ClothBoneColliderWorkPending(ClothBoneLocalState &local,const ClothC
     for(float v:c.size)if(!std::isfinite(v))return false;
     if(c.size[0]<=0)return false;
     for(float v:c.center)if(!std::isfinite(v))return false;
+    const bool sphere=!strcmp(c.componentType,"BeyondBoneSphereCollider");
+    const bool capsule=!strcmp(c.componentType,"BeyondBoneCapsuleCollider");
+    if(!sphere&&!capsule)return false;
+    identities.push_back({c.id,c.transform,c.slot,c.transformSlot,int(c.flags),int(capsule)});
+    geometry.push_back({c.center[0],c.center[1],c.center[2],c.size[0],c.size[1],c.size[2]});
     bool zero=true;
     for(float v:c.radius){if(!std::isfinite(v)||v<0)return false;zero&=v==0;}
     for(double v:c.oldEndpoints){if(!std::isfinite(v))return false;zero&=v==0;}
     for(double v:c.nextEndpoints){if(!std::isfinite(v))return false;zero&=v==0;}
     if(zero) {++empty;continue;}
-    const bool sphere=!strcmp(c.componentType,"BeyondBoneSphereCollider");
-    const bool capsule=!strcmp(c.componentType,"BeyondBoneCapsuleCollider");
-    if((!sphere&&!capsule)||c.radius[0]<=0||(capsule&&c.radius[1]<=0))return false;
+    if(c.radius[0]<=0||(capsule&&c.radius[1]<=0))return false;
     filled[populated++]={c.id,c.transform};
   }
-  if(!empty)return false;
+  // Reused native slots can contain the previous collider's completed WorkData.
+  // Only the first unpublished input may wait for it; its current owner, mapping
+  // and static geometry must remain identical throughout that bounded wait.
+  if(!local.colliderInputIdentities.empty() &&
+      (local.colliderInputIdentities!=identities || local.colliderInputGeometry!=geometry))return false;
   for(const auto &prior:local.colliderInputPopulated)
     if(std::find(filled.begin(),filled.begin()+populated,prior)==filled.begin()+populated)return false;
   local.colliderInputPopulated.assign(filled.begin(),filled.begin()+populated);
+  local.colliderInputIdentities=std::move(identities);
+  local.colliderInputGeometry=std::move(geometry);
   return true;
+}
+static bool ClothBoneFirstInputWindow(const ClothBoneLocalState &local,const ClothContactSample &sample,
+                                     uint64_t now,uint64_t deadline) {
+  return !local.colliderInputReady && !local.solverFrames && !local.published && now<deadline &&
+      (!local.colliderInputWaitFrames || (now>=local.colliderInputWaitStart &&
+       now-local.colliderInputWaitStart<750 &&
+       (sample.frame==local.colliderInputWaitFrame || local.colliderInputWaitFrames<120)));
 }
 enum class ClothBoneInputReadiness { Failed, Waiting, Ready };
 static ClothBoneInputReadiness ClothBoneLocalInputReadiness(int slot,const ClothContactSample &sample,uint64_t now) {
@@ -623,6 +655,13 @@ static ClothBoneInputReadiness ClothBoneLocalInputReadiness(int slot,const Cloth
   if(!ClothBoneBodyInput(b,sample,false))return refuse("local-body-collider-native-input-unconfirmed");
   if(!ClothBoneSideInput(b,sample,false))return refuse("body-side-collider-native-input-unconfirmed");
   const bool body=ClothBoneBodyInput(b,sample),side=ClothBoneSideInput(b,sample);
+  int empty=0,populated=0;
+  if((!body || !side || (l.colliderInputWaitFrames&&!l.colliderInputReady)) &&
+      !ClothBoneColliderWorkPending(l,sample,empty,populated))
+    return refuse("local-collider-first-input-identity-or-workdata-invalid");
+  if(l.colliderInputWaitFrames&&!l.colliderInputReady &&
+      !ClothBoneFirstInputWindow(l,sample,now,b.modeDeadline))
+    return refuse("local-collider-first-workdata-timeout");
   if(body && side) {
     if(!l.colliderInputReady && l.colliderInputWaitFrames)
       Log("[CLOTH-BONE-INPUT] stage=first-workdata-ready component=%s session=%llu generation=%llu command=%u frame=%d team=%d waitFrames=%u waitMs=%llu renderPublished=%d contactVerified=0",
@@ -630,16 +669,14 @@ static ClothBoneInputReadiness ClothBoneLocalInputReadiness(int slot,const Cloth
           now-l.colliderInputWaitStart,int(l.published));
     l.colliderInputReady=true;return ClothBoneInputReadiness::Ready;
   }
-  int empty=0,populated=0;
-  if(l.colliderInputReady || l.solverFrames || l.published || !ClothBoneColliderWorkPending(l,sample,empty,populated))
+  if(l.colliderInputReady || l.solverFrames || l.published)
     return refuse(!body?"local-body-collider-native-input-unconfirmed":"body-side-collider-native-input-unconfirmed");
   if(!l.colliderInputWaitFrames) {
     l.colliderInputWaitStart=now;
     Log("[CLOTH-BONE-INPUT] stage=awaiting-first-workdata component=%s session=%llu generation=%llu command=%u frame=%d team=%d colliders=%d pendingColliders=%d populatedColliders=%d blendWeight=%g renderPublished=0 maxWaitMs=750 maxFrames=120",
         b.profile->component,b.owner.session,b.owner.generation,b.command,sample.frame,b.team[1],sample.colliders,empty,populated,sample.blendWeight);
   }
-  if(now>=b.modeDeadline || now-l.colliderInputWaitStart>=750 ||
-      (sample.frame!=l.colliderInputWaitFrame && l.colliderInputWaitFrames>=120))
+  if(!ClothBoneFirstInputWindow(l,sample,now,b.modeDeadline))
     return refuse("local-collider-first-workdata-timeout");
   if(sample.frame!=l.colliderInputWaitFrame) {l.colliderInputWaitFrame=sample.frame;++l.colliderInputWaitFrames;}
   l.colliderInputPending=true;return ClothBoneInputReadiness::Waiting;
@@ -979,11 +1016,22 @@ static bool ClothBoneResponseInputRead(int slot,void *manager,double &positionEr
   std::array<bool,3> found{};positionError=0;rotationDot=1;
   for(int n=0;n<chunk.count;++n){auto c=CollisionItem(list,n,"BeyondDynamicBone.ColliderComponent");if(!c)continue;int k=-1;
     for(int j=0;j<3;++j)if(c==ClothTarget(l.colliders[j]))k=j;
-    if(k<0||found[k])return false;found[k]=true;
+    void *expectedTransform=nullptr;
+    if(k>=0){if(found[k])return false;found[k]=true;
+      expectedTransform=ClothTarget(s.bones[s.local.recipe->responses[k].frame.target].bone);
+    }else{
+      // A rebuilt ribbon also owns calf capsules. They are native inputs, but
+      // are not one of the three frames driven by the skirt response.
+      const auto *sheet=s.contactPartner>=0&&s.contactPartner<s_clothBoneCount?&s_clothBoneSlots[s.contactPartner]:nullptr;
+      if(!sheet||!ClothBoneRibbonPair(*sheet,s)||!ClothBonePair(*sheet,s)||
+          process!=CollisionGc(sheet->process[1])||l.team!=sheet->team[1])return false;
+      expectedTransform=ClothTarget(ClothBoneSolverColliderRef(*sheet,c));
+    }
     int index=chunk.start+n;void *actual=nullptr,*args[]{&index};int16_t owner=0;double p[3]{},expected[4]{};float q[4]{};
-    if(!ClothInvoke(get,&access,args,actual)||actual!=ClothTarget(s.bones[s.local.recipe->responses[k].frame.target].bone)||
-        !ClothInputArrayValue(owners,index,"System.Int16",&owner,sizeof(owner))||owner!=l.team||
-        !ClothInputArrayValue(positions,index,"Unity.Mathematics.double3",p,sizeof(p))||
+    if(!expectedTransform||!ClothInvoke(get,&access,args,actual)||actual!=expectedTransform||
+        !ClothInputArrayValue(owners,index,"System.Int16",&owner,sizeof(owner))||owner!=l.team)return false;
+    if(k<0)continue;
+    if(!ClothInputArrayValue(positions,index,"Unity.Mathematics.double3",p,sizeof(p))||
         !ClothInputArrayValue(rotations,index,"Unity.Mathematics.quaternion",q,sizeof(q))||!eiem_cloth_response::Rotation(l.appliedWorld[k],expected))return false;
     double error=0,dot=0,norm=0;for(int j=0;j<3;++j){if(!std::isfinite(p[j]))return false;error+=(p[j]-l.appliedWorld[k].v[12+j])*(p[j]-l.appliedWorld[k].v[12+j]);}
     for(int j=0;j<4;++j){if(!std::isfinite(q[j]))return false;dot+=q[j]*expected[j];norm+=q[j]*q[j];}
@@ -993,6 +1041,9 @@ static bool ClothBoneResponseInputRead(int slot,void *manager,double &positionEr
 }
 static void ClothBoneResponseInput(int slot,void *manager) {
   auto &s=s_clothBoneSlots[slot];auto &l=s.local.response;const int frame=ClothFrame();
+  // This readback observes the three-frame skirt/ribbon consumer only.
+  // Sleeve source followers do not own a separate consumer Team.
+  if(!s.local.recipe||!s.local.recipe->responseConsumer||s.local.recipe->responseCount!=3||l.colliders.size()!=3)return;
   if(!l.prepared||l.disabled||!l.updates||!s.pending||s.stopRequested||s.tx.cancelled||!s.local.published||
       s.tx.phase!=eiem_cloth_rebuild::Phase::Active||l.frame!=frame||l.inputFrame==frame||(l.updates>3&&l.updates%600))return;
   l.inputFrame=frame;double error=NAN,dot=NAN;bool known=false;

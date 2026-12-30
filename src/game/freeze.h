@@ -17,10 +17,9 @@
 
 #include <cstring>
 
-static bool g_animatorWasEnabled = true;
 // 冻结选项：勾选后连飘带/裙子/头发等从骨一起冻结；默认关 = 从骨保持实时演算。
-static bool g_freezeAccessories = false;
 static void (*g_onFreezeReleased)() = nullptr;
+static bool (*g_canCancelFreezeCloth)() = nullptr;
 
 // ---- FinalIK / 游戏 IK 组件抑制（参照 {EIEM} trojan.h 采集逻辑，AGPL-3.0）----
 // 冻结时把角色根上会写骨骼的 IK/动画组件一并禁用，解冻恢复。
@@ -37,13 +36,14 @@ static void *s_animatorMono = nullptr;
 
 // ---- 已冻结角色的"写者把手" ----
 // 冻结写者与当前实例绑定。切走保存姿态并释放旧把手，切回时重新捕获。
-static void RegisterCurrentGrip() {
-  if (!LiveBehaviour(g_charAnimator)) return;
+static bool RegisterCurrentGrip(bool requireAnimator=false) {
+  if (!LiveBehaviour(g_charAnimator)) return false;
   for (const auto &old : g_frozenGrips)
-    if (old.animator == g_charAnimator) return;
+    if (old.animator == g_charAnimator) return false;
   FrozenGrip grip;
   grip.animator = g_charAnimator;
   CaptureGripComponent(grip, g_charAnimator);
+  if (requireAnimator && grip.components.empty()) return false;
   CaptureGripComponent(grip, g_charAnimComp);
   CaptureGripComponent(grip, s_animatorMono);
   for (int i = 0; i < s_ikBipedCount; ++i) CaptureGripComponent(grip, s_ikBiped[i]);
@@ -52,6 +52,7 @@ static void RegisterCurrentGrip() {
   for (int i = 0; i < s_ikDamperCount; ++i) CaptureGripComponent(grip, s_ikDamper[i]);
   g_frozenGrips.push_back(std::move(grip));
   Log("[POSER] frozen grip registered (animator=%p, grips=%d)", g_charAnimator, int(g_frozenGrips.size()));
+  return true;
 }
 static void ResetFreezeWriters() {
   s_ikBipedCount = s_ikGrounderCount = s_ikLookAtCount = s_ikDamperCount = 0;
@@ -238,12 +239,13 @@ static void FreezeCharacter() {
 
 static void UnfreezeCharacter() {
   if (!g_frozen) { ReleaseGripFor(g_charAnimator); return; }
+  const bool restoreAccessories = g_freezeAccessories;
   g_frozen = false; // Stop all maintenance before restoring component state.
-  ClothRequestPlayback(false);
+  if(!g_canCancelFreezeCloth||g_canCancelFreezeCloth())ClothRequestPlayback(false);
   if (g_onFreezeReleased) g_onFreezeReleased();
   ReleaseGripFor(g_charAnimator);
   if (CharAnimatorAlive()) {
-    if (g_freezeAccessories) SetAllPhysicsEnabled(true);
+    if (restoreAccessories) SetAllPhysicsEnabled(true);
   }
   ResetFreezeWriters();
   Log("[POSER] Unfrozen");

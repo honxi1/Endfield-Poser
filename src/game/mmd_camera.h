@@ -1,14 +1,27 @@
 #pragma once
 #include "core/frame_driver.h"
+#include "core/tool_close_state.h"
 #include "core/game_hooks.h"
-#include "game/first_person.h"
 #include "math/mmd_camera.h"
+#include "game/first_person.h"
+#ifndef POSER_DESKTOP_ONLY
+#include "math/vr_bridge_state.h"
+#endif
 #include <string>
 #include <memory>
 
-// Camera objects are only read/written in CameraManager's verified game callback.
+// Camera objects are read/written on the verified game callbacks (camera tail,
+// and SRP recording reconciliation while gameplay time is held).
 // Playback/editor threads publish a pose under g_poseMutex and never call Unity.
 namespace mmd_camera {
+#ifdef POSER_DESKTOP_ONLY
+static constexpr bool VrSessionActive() { return false; }
+#else
+static poser_vr::BridgeSession vrSession;
+static poser_vr::CameraFrameGate vrCameraFrames;
+static std::atomic<uint64_t> vrRecenterRequest{0};
+static bool VrSessionActive() { return vrSession.active(GetTickCount64()); }
+#endif
 struct Request {
   bool active = false;
   uint64_t session = 0;
@@ -48,12 +61,16 @@ static void SetFixed(bool enabled,void *actor=nullptr) {
 }
 static std::atomic<uint64_t> applied{0},callbacks{0},lastSequence{0},repeatedFrames{0};
 static std::atomic<double> lastCallback{-1e30},sourceFrame{0};
+static double (*sampleClock)() = nullptr;
 static std::atomic<bool> restorePending{false},driverPaused{false};
 static std::atomic<const char*> status{u8"镜头未启用"};
 static void *getMain = nullptr, *getFov = nullptr, *setFov = nullptr,
             *getOrtho = nullptr, *setOrtho = nullptr, *getSize = nullptr, *setSize = nullptr,
             *getPhysical = nullptr, *setPhysical = nullptr;
+static void *getNear=nullptr,*setNear=nullptr;
 static bool ready = false;
+static std::atomic<bool> observe{false};
+static std::shared_ptr<const mmd::CameraPose> observed;
 static void *brainClass=nullptr,*getDriverEnabled=nullptr,*setDriverEnabled=nullptr;
 struct LensVector {float x=0,y=0;};
 static void *getFocal=nullptr,*setFocal=nullptr,*getSensor=nullptr,
@@ -68,12 +85,15 @@ struct Lease {
   void *camera = nullptr, *transform = nullptr;
   uint32_t cameraRef = 0, transformRef = 0;
   uint64_t session = 0;
+  int mode=0; // 0: authored/fixed, 1: native free look, 2: animated head.
   Vec3 position;
   Quat rotation;
   float fov = 60, size = 5;
   bool ortho = false, physical = false;
   bool hasPose = false;
   mmd::CameraPose lastPose;
+  Quat inputRotation;
+  bool hasInputRotation=false;
   void *driver=nullptr;
   uint32_t driverRef=0;
   bool driverEnabled=false;
@@ -84,6 +104,8 @@ struct Lease {
   float focalLength=0;
   int gateFit=0;
   LensVector lensShift;
+  bool nearCaptured=false;
+  float nearClip=.3f;
 } static lease;
 static bool Call(void *method,void *object,void **args=nullptr,void **result=nullptr) {
   if (!method || !il2cpp_runtime_invoke) return false;
@@ -102,17 +124,48 @@ template<class T> static bool Read(void *method,void *object,T &value) {
 template<class T> static bool Write(void *method,void *object,T value) {
   void *args[]={&value};return Call(method,object,args);
 }
-// 相机的位置和朝向必须**一次性**写下去。
-// 分两次写会在两次调用之间留下"新位置 + 旧朝向"的中间态；游戏的视锥剔除是
-// job 化的，可能在那个缝里跑一次，于是这一帧的视锥是错的，建筑/部件被判成
-// 不可见——表现就是随机闪一下。有 SetPositionAndRotation 就优先用它。
-static bool PlaceTransform(void *transform,Vec3 position,Quat rotation) {
-  if (g_transform_set_positionAndRotation) {
-    void *args[]={&position,&rotation};
-    return Call(g_transform_set_positionAndRotation,transform,args);
+struct FirstHeadLease {
+  void *head=nullptr,*actor=nullptr;
+  uintptr_t native=0;
+  uint32_t headRef=0,actorRef=0;
+  Vec3 scale{1,1,1};
+  bool hidden=false;
+} static firstHead;
+static uintptr_t NativeIdentity(void *object) {
+  if(!object)return 0;
+  __try {return *reinterpret_cast<uintptr_t*>(static_cast<char*>(object)+0x10);}
+  __except(1){return 0;}
+}
+// Before posing, temporarily restore the scale; retain the original capture.
+// A failed restore keeps ownership and is retried, including during shutdown.
+static bool RestoreFirstHead(bool release=true) {
+  if(!firstHead.head)return true;
+  if(firstHead.hidden&&firstHead.native==NativeIdentity(firstHead.head)) {
+    if(!Write(g_transform_set_localScale,firstHead.head,firstHead.scale)) {
+      first_person::status=u8"等待恢复原角色头部";return false;
+    }
   }
-  return Write(g_transform_set_position,transform,position) &&
-         Write(g_transform_set_rotation,transform,rotation);
+  firstHead.hidden=false;
+  if(release) {
+    FreeGripHandle(firstHead.headRef);FreeGripHandle(firstHead.actorRef);
+    firstHead={};first_person::headHolding=false;
+  }
+  return true;
+}
+static bool HideFirstHead(void *actor,void *head) {
+  if(!g_transform_get_localScale||!g_transform_set_localScale||!il2cpp_gchandle_new||!il2cpp_gchandle_free)return false;
+  if(firstHead.head&&(firstHead.head!=head||firstHead.actor!=actor||firstHead.native!=NativeIdentity(head)))
+    if(!RestoreFirstHead())return false;
+  if(!firstHead.head) {
+    Vec3 scale;auto native=NativeIdentity(head);
+    if(!native||!Read(g_transform_get_localScale,head,scale)||!first_person::Finite(scale))return false;
+    firstHead={head,actor,native,il2cpp_gchandle_new(head,false),il2cpp_gchandle_new(actor,false),scale};
+    first_person::headHolding=true;
+    if(!firstHead.headRef||!firstHead.actorRef){RestoreFirstHead();return false;}
+  }
+  // Mark ownership before writing: an invocation can fail after a partial write.
+  firstHead.hidden=true;
+  return Write(g_transform_set_localScale,head,firstHead.scale*.001f);
 }
 static void *CameraComponent(void *camera,void *klass) {
   if(!klass || !g_component_get_gameObject || !g_gameObject_GetComponent ||
@@ -144,37 +197,15 @@ static void ReleaseRefs() {
   restorePending=false;driverPaused=false;
   focusActive=false;focusDistance=0;
 }
-// ---- 第一人称隐藏头部：把 head 骨骼的 localScale 缩到 0（我们本来就是写骨骼的工具）----
-static void *fpHead = nullptr;
-static Vec3 fpHeadScale{1, 1, 1};
-static void RestoreHead() {
-  if (fpHead && UnityObjAlive(fpHead) && g_transform_set_localScale)
-    Write(g_transform_set_localScale, fpHead, fpHeadScale);
-  fpHead = nullptr;
-}
-static void HideHead(const first_person::Settings &s) {
-  if (!s.hideHead || !g_transform_get_localScale || !g_transform_set_localScale)
-    return;
-  void *head = first_person::HeadTransform();
-  if (!head)
-    return;
-  if (head != fpHead) {
-    RestoreHead();
-    Vec3 saved{1, 1, 1};
-    if (!Read(g_transform_get_localScale, head, saved))
-      return;
-    fpHead = head;
-    fpHeadScale = saved;
-  }
-  if (UnityObjAlive(fpHead))
-    Write(g_transform_set_localScale, fpHead, Vec3{1e-3f, 1e-3f, 1e-3f});
-}
 static bool Restore() {
-  RestoreHead();
+  first_person::ResetFollow();
+  first_person::active=false;
+  if(!RestoreFirstHead())return false;
   if (!lease.camera) return true;
   bool ok=true;
   if(UnityObjAlive(lease.focusData)) ok=FocusValue(lease.focusData,lease.originalFocus,true)&&ok;
   if (UnityObjAlive(lease.camera)) {
+    if(lease.nearCaptured)ok=Write(setNear,lease.camera,lease.nearClip)&&ok;
     // Physical mode may recalculate FOV from focal length. Restore it first.
     if (setPhysical) ok=Write(setPhysical,lease.camera,lease.physical)&&ok;
     ok=Write(setOrtho,lease.camera,lease.ortho)&&ok;
@@ -195,20 +226,23 @@ static bool Restore() {
   else status=u8"等待恢复原相机设置";
   return ok;
 }
-// pauseDriver=false 时只保存相机状态，不动 CinemachineBrain：第一人称要靠游戏
-// 相机继续吃鼠标来环视，一旦把驱动停掉视角就死了。
-static bool Capture(void *camera,const Request &sample,bool pauseDriver) {
+static bool Capture(void *camera,const Request &sample,int mode=0) {
   if (!UnityObjAlive(camera) || !il2cpp_gchandle_new || !il2cpp_gchandle_free) return false;
   void *transform=nullptr;
   if (!Call(g_component_get_transform,camera,nullptr,&transform) || !UnityObjAlive(transform)) return false;
   Lease saved;
   saved.camera=camera;saved.transform=transform;saved.session=sample.session;
+  saved.mode=mode;
   if (!Read(g_transform_get_localPosition,transform,saved.position) ||
       !Read(g_transform_get_localRotation,transform,saved.rotation) ||
       !Read(getFov,camera,saved.fov) || !Read(getOrtho,camera,saved.ortho) ||
       !Read(getSize,camera,saved.size) ||
       (getPhysical && !Read(getPhysical,camera,saved.physical))) return false;
   if (!std::isfinite(saved.fov) || !std::isfinite(saved.size)) return false;
+  if(getNear&&setNear) {
+    if(!Read(getNear,camera,saved.nearClip)||!std::isfinite(saved.nearClip)||saved.nearClip<=0)return false;
+    saved.nearCaptured=true;
+  }
   if(saved.physical && getFocal && setFocal && getSensor && getGate && setGate && getShift && setShift) {
     LensVector sensor;
     if(!Read(getFocal,camera,saved.focalLength) || !Read(getGate,camera,saved.gateFit) ||
@@ -229,7 +263,7 @@ static bool Capture(void *camera,const Request &sample,bool pauseDriver) {
   }
   // Discover once per lease. Use Behaviour's verified bool property and retain
   // its exact original value, including an already disabled camera driver.
-  if(pauseDriver && brainClass && getDriverEnabled && setDriverEnabled && g_component_get_gameObject &&
+  if(mode!=1 && brainClass && getDriverEnabled && setDriverEnabled && g_component_get_gameObject &&
      g_gameObject_GetComponent && il2cpp_class_get_type && il2cpp_type_get_object) {
     void *go=nullptr,*driver=nullptr;
     void *type=il2cpp_type_get_object(il2cpp_class_get_type(brainClass));void *args[]={type};
@@ -242,11 +276,9 @@ static bool Capture(void *camera,const Request &sample,bool pauseDriver) {
   }
   lease=saved;
   if (!saved.cameraRef || !saved.transformRef) {ReleaseRefs();return false;}
-  if (pauseDriver) {
-    restorePending=true;
-    if(lease.driver && !Write(setDriverEnabled,lease.driver,false)) {desiredActive=false;Restore();return false;}
-    driverPaused=lease.driver!=nullptr;
-  }
+  restorePending=true;
+  if(lease.driver && !Write(setDriverEnabled,lease.driver,false)) {desiredActive=false;Restore();return false;}
+  driverPaused=lease.driver!=nullptr;
   Log("[MMD-CAMERA] acquired camera=%p session=%llu focus=%p original_focus=%.4f physical_lens=%d",camera,
       (unsigned long long)saved.session,saved.focusData,saved.originalFocus,saved.physicalLens);
   return true;
@@ -268,7 +300,8 @@ static bool Apply(void *camera,void *transform,const mmd::CameraPose &p) {
     ok=Write(setFocal,camera,focal)&&ok;
   } else ok=Write(setFov,camera,p.focalLength>0?mmd::CameraVerticalFov(p.focalLength):p.fov)&&ok;
   ok=Write(setSize,camera,p.orthoSize)&&ok;
-  ok=PlaceTransform(transform,p.position,p.rotation)&&ok;
+  ok=Write(g_transform_set_position,transform,p.position)&&ok;
+  ok=Write(g_transform_set_rotation,transform,p.rotation)&&ok;
   if(UnityObjAlive(lease.focusData)) {
     float distance=mmd::CameraFocusDistance(p);
     bool focused=FocusValue(lease.focusData,distance,true);
@@ -277,50 +310,15 @@ static bool Apply(void *camera,void *transform,const mmd::CameraPose &p) {
   } else {focusActive=false;focusDistance=0;}
   return ok;
 }
-// 第一人称：借用游戏相机，只把主相机搬到当前角色头部（朝向由游戏自己写）。
-// 返回 true 表示本帧已由第一人称处理，调用方不需要再 Restore。
-static bool PumpFirstPerson(void *camera) {
-  if (!first_person::desired.load()) return false;
-  const first_person::Settings s=first_person::Snapshot();
-  RestoreHead(); // 每帧先还原；只有真正接管相机后才重新隐藏头部
-  if (!UnityObjAlive(camera)) { status=u8"等待游戏主相机"; return true; }
-  // MMD/fixed tracking pauses the camera driver; first person must release
-  // that lease before recapturing without pausing the native mouse control.
-  if (lease.camera && (lease.camera!=camera || lease.session!=0) && !Restore()) return true;
-  bool fresh=false;
-  if (!lease.camera) {
-    Request fp{};
-    if (!Capture(camera,fp,false)) { status=u8"无法保存原相机状态，未接管"; return true; }
-    fresh=true;
-  }
-  if (!UnityObjAlive(lease.transform)) { Restore(); status=u8"相机实例已失效"; return true; }
-  Vec3 position; Quat rotation;
-  if (!first_person::Solve(lease.transform,s,position,rotation)) {
-    if (fresh) Restore(); // 还没拿到头骨，别占着相机
-    status=u8"第一人称：等待角色头骨";
-    return true;
-  }
-  if (!PlaceTransform(lease.transform,position,rotation)) {
-    Restore(); status=u8"第一人称相机写入失败，已退出接管";
-    return true;
-  }
-  lease.lastPose.position=position;lease.lastPose.rotation=rotation;lease.hasPose=true;
-  HideHead(s);
-  ++applied; status=u8"第一人称（借用游戏相机）";
-  return true;
-}
 static bool Pump(void *camera,const Request &sample) {
   ++callbacks;lastCallback=FrameNow();
   bool active=sample.active && !CharacterSwitchInProgress() &&
-              sample.actor==g_charAnimator && UnityObjAlive(sample.actor) &&
+              UnityObjAlive(sample.actor) &&
               (!sample.followActor || UnityObjAlive(sample.followActor));
   if (!active) {
-    if (PumpFirstPerson(camera)) return false;
-    RestoreHead();
     if (Restore()) status=u8"镜头已停止，原相机已恢复";
     return false;
   }
-  RestoreHead(); // MMD 镜头优先：第一人称让位时把头还回去
   const auto &p=sample.pose;
   auto finite=[](Vec3 v){return std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z);};
   if (!finite(p.position) || !finite(p.target) || !std::isfinite(p.fov) || !std::isfinite(p.orthoSize) ||
@@ -328,10 +326,10 @@ static bool Pump(void *camera,const Request &sample) {
       !std::isfinite(QuatLen(p.rotation)) || QuatLen(p.rotation)<.5f) {
     desiredActive=false;Restore();status=u8"镜头参数不是有限数值，请复位镜头调整";return false;
   }
-  if (lease.camera && (lease.camera!=camera || lease.session!=sample.session))
+  if (lease.camera && (lease.camera!=camera || lease.session!=sample.session || lease.mode!=0))
     if (!Restore()) return false;
   if (!UnityObjAlive(camera)) {status=u8"等待游戏主相机";return false;}
-  if (!lease.camera && !Capture(camera,sample,true)) {status=u8"无法保存原相机状态，未接管";return false;}
+  if (!lease.camera && !Capture(camera,sample)) {status=u8"无法保存原相机状态，未接管";return false;}
   if (!UnityObjAlive(lease.transform)) {Restore();status=u8"相机实例已失效";return false;}
   if (!Apply(camera,lease.transform,p)) {desiredActive=false;Restore();status=u8"相机写入失败，已退出接管";return false;}
   lease.lastPose=p;lease.hasPose=true;
@@ -341,6 +339,84 @@ static bool Pump(void *camera,const Request &sample) {
   return true;
 }
 static void Pump(void *camera) {Pump(camera,request);}
+static bool PumpFirstPerson(void *camera,const first_person::ActorSettings &s,
+    const first_person::Context *context,first_person::ViewMode viewMode) {
+  first_person::active=false;
+  const bool playback=viewMode==first_person::ViewMode::Playback;
+  if(poser_close::Closing())return false;
+  if(context&&context->blocked){first_person::status=u8"第一人称暂让位于校准或 Blender 编辑";return false;}
+  if(viewMode==first_person::ViewMode::None) {
+    first_person::status=!playback&&s.mmdEnabled?u8"第一人称：等待 MMD 播放":u8"第一人称未开启";return false;
+  }
+  ++callbacks;lastCallback=FrameNow();
+  if(!first_person::Valid(s)||(!s.pinTarget&&CharacterSwitchInProgress())) {
+    Restore();first_person::status=u8"第一人称：等待角色就绪";return true;
+  }
+  first_person::PlaybackTarget current;const first_person::PlaybackTarget *target=nullptr;
+  const void *boundActor=s.target?s.target->actor:g_charAnimator;
+  if(playback) {
+    if(context->squad||context->owner==boundActor)
+      target=first_person::Select(*context,s,s.target?s.target->actor:g_charAnimator);
+  } else if(s.pinTarget) {
+    if(s.target) {
+      current.actor=s.target->actor;current.head=s.target->head;
+      current.headToView=s.target->headingBias;current.oriented=s.target->headingReady;
+      target=&current;
+    }
+  } else {
+    current.actor=g_charAnimator;current.head=GetHumanoidBone(Head);
+    if(context&&context->owner==g_charAnimator&&context->targets[0].head==current.head) {
+      current.headToView=context->targets[0].headToView;current.oriented=context->targets[0].oriented;
+    }
+    target=&current;
+  }
+  if(!target||!UnityObjAlive(target->actor)||!UnityObjAlive(target->head)) {
+    Restore();first_person::status=playback?u8"第一人称：所选队员未参与或头骨不可用":u8"第一人称：等待角色头骨";
+    return true;
+  }
+  const bool headLook=s.followHead&&target->oriented;
+  const int mode=headLook?2:1;
+  const uint64_t session=playback?context->session:0;
+  if(lease.camera&&(lease.camera!=camera||lease.session!=session||lease.mode!=mode))
+    if(!Restore())return true;
+  if(!RestoreFirstHead(false))return true;
+  if(!UnityObjAlive(camera)){first_person::status=u8"第一人称：等待主相机";return true;}
+  if(!lease.camera) {
+    Request request;request.session=session;
+    if(!Capture(camera,request,mode)){first_person::status=u8"第一人称：无法保存原相机";return true;}
+  }
+  Vec3 position;Quat rotation;
+  if(!UnityObjAlive(lease.transform)||!Read(g_transform_get_position,target->head,position)||
+      !Read(g_transform_get_rotation,headLook?target->head:lease.transform,rotation)) {
+    Restore();first_person::status=u8"第一人称：无法读取目标姿态";return true;
+  }
+  if(headLook)rotation=NormQ(rotation*target->headToView);
+  else {
+    // Do not compound pitch when a paused driver leaves our last result intact.
+    if(lease.hasPose&&lease.hasInputRotation&&Quat::Angle(rotation,lease.lastPose.rotation)<.001f)
+      rotation=lease.inputRotation;
+    else {lease.inputRotation=rotation;lease.hasInputRotation=true;}
+  }
+  mmd::CameraPose pose;
+  bool solved=first_person::Solve(position,rotation,s,pose);
+  void *root=solved?SafeGetComponentTransform(target->actor):nullptr;
+  if(solved&&UnityObjAlive(root)) {
+    solved=first_person::smoothing.solveAttached(s.followGeneration,target->actor,target->head,lease.transform,
+        FrameNow(),s.smoothingSeconds,headLook,GetBoneWorldPos(root),GetBoneWorldRot(root),pose.position,pose.rotation);
+    pose.target=pose.position+pose.rotation*Vec3{0,0,3};
+  }
+  if(!solved||!Apply(camera,lease.transform,pose)||
+      (lease.nearCaptured&&!Write(setNear,camera,.02f))) {
+    Restore();first_person::status=u8"第一人称写入失败，等待恢复";return true;
+  }
+  bool hidden=true;
+  if(s.hideHead)hidden=HideFirstHead(target->actor,target->head);
+  else hidden=RestoreFirstHead();
+  lease.lastPose=pose;lease.hasPose=true;++applied;first_person::active=true;
+  first_person::status=!hidden?u8"第一人称中；头部隐藏未就绪":headLook?u8"第一人称：跟随动作头部":
+    playback&&s.followHead?u8"头部朝向未校准，暂用游戏环视":u8"第一人称：游戏鼠标环视";
+  status=first_person::status.load();return true;
+}
 struct FixedLease {
   uint64_t session=0;void *actor=nullptr,*target=nullptr;
   uint32_t actorRef=0,targetRef=0;Quat reference;
@@ -394,38 +470,101 @@ static bool BuildFixed(void *camera,const FixedRequest &f,Request &out,double no
   fixedStatus=u8"固定跟踪中：距离与焦距已锁定";return true;
 }
 // The native game uses instance void TailLateTick(float), including MethodInfo.
+// Recording can sample after TailLateTick, or its optional observer can lose a
+// try-lock race. Reconcile the current immutable camera sample at SRP-before,
+// on the same game thread, instead of exporting the previous sample's camera.
+static bool SyncRecording(void *camera,double now) {
+  if(RuntimeClosing()||poser_close::Closing()||!UnityObjAlive(camera))return false;
+  auto snapshot=std::atomic_load(&published);Request sample=snapshot?*snapshot:Request{};
+  sample.active=sample.active&&desiredActive.load()&&sample.session==desiredSession.load();
+  if(fixedEnabled.load()) {
+    auto fixed=std::atomic_load(&fixedPublished);sample={};
+    if(!fixed||!BuildFixed(camera,*fixed,sample,now))return false;
+  }
+  if(!sample.active)return Restore();
+  return Pump(camera,sample);
+}
 using TailFn=void(__fastcall *)(void*,float,void*);
 static TailFn original=nullptr;
 static void (*framePulse)() = nullptr;
 static bool (*needsCamera)() = nullptr;
 static void (*afterCamera)(void *) = nullptr;
+static void ApplyGameCamera(void *camera) {
+  auto snapshot=std::atomic_load(&published);
+  Request sample=snapshot?*snapshot:Request{};
+  sample.active=sample.active && !poser_close::Closing() && desiredActive.load() && sample.session==desiredSession.load();
+  auto fpContext=std::atomic_load(&first_person::context);
+  const auto fp=first_person::Snapshot();
+  const auto mode=first_person::SelectViewMode(fp,fpContext&&fpContext->playback,
+      sample.active||fixedEnabled.load(),fp.preferFirstPerson);
+  const bool first=PumpFirstPerson(camera,fp,fpContext.get(),mode);
+  if(!first&&lease.mode!=0&&!Restore())return;
+  const bool tracking=!first&&!poser_close::Closing()&&fixedEnabled.load();
+  if(tracking) {
+    auto fixed=std::atomic_load(&fixedPublished);sample={};
+    if(fixed)BuildFixed(camera,*fixed,sample,sampleClock?sampleClock():FrameNow());
+  } else if(!fixedEnabled.load()||poser_close::Closing())ReleaseFixed();
+  bool appliedSample=false;
+  if(!first&&RestoreFirstHead())appliedSample=Pump(camera,sample);
+  if(observe.load()&&UnityObjAlive(camera)) {
+    void *transform=nullptr;
+    if(Call(g_component_get_transform,camera,nullptr,&transform)&&UnityObjAlive(transform)) {
+      mmd::CameraPose view;
+      view.position=GetBoneWorldPos(transform);view.rotation=GetBoneWorldRot(transform);
+      bool ortho=false;Read(getFov,camera,view.fov);Read(getOrtho,camera,ortho);Read(getSize,camera,view.orthoSize);
+      view.perspective=!ortho;view.target=view.position+view.rotation*Vec3{0,0,3};
+      std::atomic_store(&observed,std::make_shared<const mmd::CameraPose>(view));
+    }
+  }
+  if(tracking&&sample.active) {
+    if(appliedSample)status=u8"固定跟踪中（关闭跟踪恢复原相机）";
+    else {fixedEnabled=false;fixedStatus=status.load();}
+  }
+  // Observe the final game/MMD camera, after any playback offset is applied.
+  std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
+  if(lock.owns_lock() && afterCamera)afterCamera(camera);
+}
 static void __fastcall Tail(void *self,float dt,void *method) {
+  if(RuntimeClosing()||!g_frameThreadAllowed||!g_frameThreadAllowed()) {original(self,dt,method);return;}
+  RuntimeThreadScope runtime(false);
+  if(!runtime.ready) {original(self,dt,method);return;}
+  RestoreFirstHead(false);
   original(self,dt,method);
   if (RuntimeClosing()) return;
   if (framePulse) framePulse();
+  // VR samples the final base camera at HG render entry, even when this mode
+  // has paused Cinemachine. Avoid stepping first-person smoothing twice.
+  if(VrSessionActive())return;
   try {
-    // Immutable body/camera sample: editor lock contention cannot delay camera
-    // handoff, replacement or restoration. Leases belong only to this callback.
-    auto snapshot=std::atomic_load(&published);
-    Request sample=snapshot?*snapshot:Request{};
-    sample.active=sample.active && desiredActive.load() && sample.session==desiredSession.load();
     void *camera=nullptr;
     Call(getMain,self,nullptr,&camera);
-    const bool tracking=fixedEnabled.load();
-    if(tracking) {
-      auto fixed=std::atomic_load(&fixedPublished);sample={};
-      if(fixed)BuildFixed(camera,*fixed,sample);
-    } else ReleaseFixed();
-    const bool appliedSample=Pump(camera,sample);
-    if(tracking&&sample.active) {
-      if(appliedSample)status=u8"固定跟踪中（关闭跟踪恢复原相机）";
-      else {fixedEnabled=false;fixedStatus=status.load();}
-    }
-    // Observe the final game/MMD camera, after any playback offset is applied.
-    std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
-    if(lock.owns_lock() && afterCamera)afterCamera(camera);
-  } catch (...) {desiredActive=false;fixedEnabled=false;status=u8"相机回调异常，等待恢复";}
+    ApplyGameCamera(camera);
+  } catch (...) {desiredActive=false;fixedEnabled=false;first_person::active=false;Restore();status=u8"相机回调异常，等待恢复";}
 }
+#ifndef POSER_DESKTOP_ONLY
+// Optional ABI called by the VR module on Unity's admitted main thread.
+// No HMD pose enters Poser's camera; the VR module applies it to its eye pair.
+static bool PrepareVrCamera(void *camera,int frame) {
+  if(RuntimeClosing() || !ready || frame<0 ||
+      !vrSession.active(GetTickCount64()))return false;
+  if(!g_frameThreadAllowed||!g_frameThreadAllowed())return false;
+  RuntimeThreadScope runtime(false);
+  if(!runtime.ready || !UnityObjAlive(camera))return false;
+  try {
+    if(vrCameraFrames.alreadyPrepared(frame,reinterpret_cast<uintptr_t>(camera)))return true;
+    RunFrameTick(true,frame,5);
+    FinishGameRenderPose(frame,5);
+    ApplyGameCamera(camera);
+    if(!UnityObjAlive(camera))return false;
+    vrCameraFrames.prepared(frame,reinterpret_cast<uintptr_t>(camera));
+    return true;
+  } catch(...) {
+    vrSession.stop();
+    status=u8"VR 基础镜头同步异常，恢复普通相机回调";
+    return false;
+  }
+}
+#endif
 static bool Signature(void *method,bool isStatic,int result,int argument=-1) {
   if (!method || !il2cpp_method_get_flags || !il2cpp_method_get_param_count ||
       !il2cpp_method_get_return_type || !il2cpp_type_get_type || !il2cpp_method_get_param) return false;
@@ -485,6 +624,8 @@ static void Initialize() {
   getFov=Typed(camera,"get_fieldOfView",0xc);setFov=Typed(camera,"set_fieldOfView",1,0xc);
   getOrtho=Typed(camera,"get_orthographic",2);setOrtho=Typed(camera,"set_orthographic",1,2);
   getSize=Typed(camera,"get_orthographicSize",0xc);setSize=Typed(camera,"set_orthographicSize",1,0xc);
+  getNear=Typed(camera,"get_nearClipPlane",0xc);setNear=Typed(camera,"set_nearClipPlane",1,0xc);
+  if(!getNear||!setNear)getNear=setNear=nullptr;
   getPhysical=Typed(camera,"get_usePhysicalProperties",2);setPhysical=Typed(camera,"set_usePhysicalProperties",1,2);
   if (!getPhysical || !setPhysical) getPhysical=setPhysical=nullptr;
   getFocal=Typed(camera,"get_focalLength",0xc);setFocal=Typed(camera,"set_focalLength",1,0xc);
@@ -494,13 +635,15 @@ static void Initialize() {
   auto valueIs=[](void *method,bool setter,const char *name){
     return method && MetadataClassIs(setter?il2cpp_method_get_param(method,0):il2cpp_method_get_return_type(method),"UnityEngine",name);
   };
+  if(!valueIs(g_transform_set_localScale,true,"Vector3"))g_transform_set_localScale=nullptr;
   if(!valueIs(getSensor,false,"Vector2") || !valueIs(getShift,false,"Vector2") ||
      !valueIs(setShift,true,"Vector2") || !valueIs(getGate,false,"GateFitMode") || !valueIs(setGate,true,"GateFitMode"))
     getSensor=getShift=setShift=getGate=setGate=nullptr;
   bool api=getMain&&getFov&&setFov&&getOrtho&&setOrtho&&getSize&&setSize&&
       g_transform_set_position&&g_transform_set_rotation&&g_transform_get_localPosition&&
       g_transform_get_localRotation&&g_transform_set_localPosition&&g_transform_set_localRotation;
-  ready=api && tail && Hook(tail,"CameraManager.TailLateTick",(void*)Tail,(void**)&original);
+  ready=api && tail && StartupHook<1014, Tail>(tail,"CameraManager.TailLateTick",
+      "void(self*,f32,MethodInfo*)", &original, true);
   status=ready?u8"镜头接口已就绪":u8"游戏相机接口不兼容，镜头接管不可用";
   Log("[MMD-CAMERA] ready=%d api=%d tail=%p main=%p physical=%d autofocus=%d",ready,api,tail,getMain,getPhysical!=nullptr,focusOffset!=0);
 }

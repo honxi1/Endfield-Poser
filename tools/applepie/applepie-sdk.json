@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/zonemodAE/ApplepieManager",
+  "commit": "a237d96936a3a184f70edb2cd20ba9e6ed30e91d",
+  "version": "0.2.3",
+  "abi": "1.1",
+  "headers": {
+    "applepie.h": "c2c54171c0cab687aed2f8553baaf9b7a4cce75f88a5c4bc80aa60d8d82822ab",
+    "applepie_client.h": "7d16ef59274d606386934243436f534c44c68b625d46bb19c0c51f1cba307259",
+    "applepie_endfield_adapters.h": "d73e212a7aafd06b7add82d83df893ab7ca3a17285f2febd1fc7df2497712ff2",
+    "applepie_endfield_contracts.h": "5d7389524b1d27e6db907a2b6d062971abfd03c75af78828b69ef71c473ad0b0",
+    "applepie_il2cpp.h": "5bcf99e6d4a0366a461e009bb4e89059300cd35464a15ac835f727c22bdd07d3",
+    "applepie_native.h": "b08a66ee91cad1d7ecb000015236d5f348b5bb0aa7b8959614b9a7086fc5a161",
+    "applepie_pointer_scope.h": "688f865ab7bb3e5524abe7635abee37608ae17468909a70146502ac7703177b4",
+    "applepie_seh.h": "31fdf14705c3d21f78f67c36480531ad6ec8b1724e6903dff75919cd3a193a25"
+  }
+}

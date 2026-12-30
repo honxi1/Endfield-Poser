@@ -1,9 +1,68 @@
 #pragma once
 #include "cloth_bonecloth_profile.h"
 #include <cstring>
+#include <cstdio>
 namespace eiem_cloth_asset {
-// Verified original coat: retain its authored collider set and skin. Additional
-// calf contact is fitted from the matching installed lower-body asset.
+inline int SourceCoatColliderAlias(const ClothBoneProfile &p,int index) {
+  // This source's left jacket lists the very same pelvis ColliderComponent
+  // twice (slots 5 and 12). Preserve its source order and restoration slots;
+  // matching names alone must never authorize a duplicate live object.
+  if(index!=12||!p.runtimeGenerated||!p.prefabSha||!p.component||!p.colliders||p.colliderCount!=13||
+      strcmp(p.prefabSha,"e9127b5b19a416823ea65891c84f078d6d0e92c45bc3625ef447e0e40c00c202")||
+      strcmp(p.component,"MC_sweetpie_jacket_L"))return -1;
+  for(int n:{5,12}){const auto &c=p.colliders[n];if(!c.name||!c.parent||c.parentIsAnimator||
+      strcmp(c.name,"Bip001_Pelvis")||strcmp(c.parent,"Bip001"))return -1;}
+  return 5;
+}
+inline bool SourceMingheCoat(const char *sha,const char *component) {
+  return sha&&component&&!strcmp(sha,"9c582aa500cb1f8252e2d0833199ba45ef11fa897b19b3df123dcd769827b59c")&&
+      !strcmp(component,"MC_minghe_Skirt");
+}
+// The authored fixed region reaches below the hips. Release only its ten
+// interior inputs in the private candidate; keep the six upper torso mounts,
+// source selection, skin, separate ribbons and offset collider leaves intact.
+inline bool SourceMingheCoatSelection(const ClothBoneProfile &p) {
+  if(!SourceMingheCoat(p.prefabSha,p.component)||!p.runtimeGenerated||!p.runtimeFixedForks||
+      !p.runtimeForkCoat||p.runtimeSeparatedCoat||p.loop||!p.candidateAttributes||
+      !p.bones||p.boneCount!=60||p.rootCount!=6||p.depth!=7||!p.roots||!p.originalRoots||
+      p.candidateIgnoredCount!=6||!p.candidateIgnored||p.foreignIgnoredCount||p.ownershipCount||
+      p.inputAnchorCount||p.sourceBranchCount||p.prebuildId||p.releasedFixedCount||p.generatedLocal||
+      p.originalExcludedCount!=13)return false;
+  bool points[2][4][7]{},helpers[2][3]{};int fixed=0,moving=0,roots=0,ignored=0;
+  for(int n=0;n<p.boneCount;++n) {
+    const auto &b=p.bones[n];if(!b.name||!b.parentName||strlen(b.name)<21)return false;
+    const char side=b.name[6],chain=b.name[13];const int row=b.name[16]-'0';
+    if((side!='L'&&side!='R')||chain<'a'||chain>'d'||row<0||row>6||(chain=='d'&&row==0))return false;
+    char name[64]{},parent[64]{};std::snprintf(name,sizeof(name),"cloth_%c_coat_%c_%02d_jnt",side,chain,row);
+    const bool passive=p.Passive(n);const int s=side=='R',c=chain-'a';
+    if(passive) {
+      if(chain!='d'||row<4||helpers[s][row-4]||b.attribute!=2||b.column!=-1||b.depth!=-1)return false;
+      helpers[s][row-4]=true;++ignored;std::snprintf(parent,sizeof(parent),"%s",name);
+      std::snprintf(name,sizeof(name),"%s_%s",parent,row==4?"collider":"collder");
+      for(int k=0;k<p.boneCount;++k)if(p.bones[k].parent==n)return false;
+    } else {
+      if(points[s][c][row]||b.depth!=row||b.column<0||b.column>=6)return false;
+      points[s][c][row]=true;
+      const int attr=(row<=1||(chain=='a'&&row==2))?1:2;
+      if(b.attribute!=attr)return false;
+      fixed+=attr==1;moving+=attr==2;
+      if(!row) {
+        if(b.parent!=-1||p.roots[b.column]!=n)return false;
+        int count=0;for(int k=0;k<6;++k)count+=p.originalRoots[k]==n;if(count!=1)return false;
+        std::snprintf(parent,sizeof(parent),"Bip001_Spine");++roots;
+      } else std::snprintf(parent,sizeof(parent),"cloth_%c_coat_%c_%02d_jnt",side,chain=='d'&&row==1?'c':chain,row-1);
+    }
+    if(strcmp(b.name,name)||strcmp(b.parentName,parent)||
+        p.candidateAttributes[n]!=(passive||row?2:1))return false;
+    if(passive||row) {
+      if(b.parent<0||b.parent>=n||!p.bones[b.parent].name||strcmp(p.bones[b.parent].name,parent))return false;
+      if(!passive&&p.bones[b.parent].column!=b.column)return false;
+    }
+  }
+  return fixed==16&&moving==38&&roots==6&&ignored==6;
+}
+// Verified original coat: retain its authored skin and all non-thigh contacts.
+// Calf coverage and symmetric thigh replacements belong only to the candidate.
 inline bool SourceOriginalCoverageCoat(const char *sha,const char *component) {
   return sha&&component&&!strcmp(sha,"df16c2a933748015a9ed62661054c56acfe53f7893a93cf82a8472a946dea3fc")&&
       !strcmp(component,"MC_Endminm_Coat");
@@ -11,8 +70,28 @@ inline bool SourceOriginalCoverageCoat(const char *sha,const char *component) {
 inline bool OriginalCoverageCoatEligible(bool source,unsigned required,unsigned listed,unsigned covered) {
   return source&&(required&3)!=0&&(listed&covered&3)==3&&(required&~covered&~12u)==0;
 }
-inline bool SourceForkCoatBody(const char *sha,const char *component) {
-  return sha&&component&&!strcmp(sha,"4f8e69c8fc479d98e3a6df946e5c3d2e88cc6fc296669f6ffc5207ae1a63a314")&&!strcmp(component,"MC_Coat");
+inline bool SourceForkCoatIdentity(const char *sha,const char *component) {
+  return sha&&component&&(!strcmp(sha,"4f8e69c8fc479d98e3a6df946e5c3d2e88cc6fc296669f6ffc5207ae1a63a314")||
+      !strcmp(sha,"1c2b86d9919d363c8d72477711b93af9e254636486158427821722d6a8d3329a"))&&!strcmp(component,"MC_Coat");
+}
+inline bool SourceForkCoatVersion(const char *sha,const char *signature) {
+  if(!sha||!signature)return false;
+  return (!strcmp(sha,"4f8e69c8fc479d98e3a6df946e5c3d2e88cc6fc296669f6ffc5207ae1a63a314")&&
+      !strcmp(signature,"79c9b9bda399520e61eca22681b4085262ade5e8672e814873a04229908c9131"))||
+      (!strcmp(sha,"1c2b86d9919d363c8d72477711b93af9e254636486158427821722d6a8d3329a")&&
+      !strcmp(signature,"740a9f5738cd108762fb3beeb447a6c6d153122d25e5faa634b1731d136ab367"));
+}
+inline bool SourceCoatThighColliders(const ClothBoneProfile &p) {
+  if(!SourceOriginalCoverageCoat(p.prefabSha,p.component)||!p.colliders||p.colliderCount!=5)return false;
+  const char *names[]{"Bip001_L_Thigh","Bip001_R_Thigh"};
+  for(int side=0;side<2;++side){int count=0;for(int n=0;n<p.colliderCount;++n){const auto &c=p.colliders[n];
+    if(c.name&&!strcmp(c.name,names[side])){if(c.parentIsAnimator||!c.parent||strcmp(c.parent,"Bip001_Pelvis"))return false;++count;}}
+    if(count!=1)return false;
+  }return true;
+}
+inline bool SourceCoatThighCollider(const ClothBoneProfile &p,size_t n) {
+  if(n>=size_t(p.colliderCount)||!SourceCoatThighColliders(p))return false;
+  const auto name=p.colliders[n].name;return name&&(!strcmp(name,"Bip001_L_Thigh")||!strcmp(name,"Bip001_R_Thigh"));
 }
 // Validate the untouched authored selection before preparing a separate
 // candidate. Its hanging points move one joint upward; the waist stays free.
@@ -42,20 +121,23 @@ inline bool SourceUpperCoatFront(const ClothBoneProfile &p) {
       !strcmp(p.bones[3].name,"clothes_pifeng_L_a_3_jnt")&&!strcmp(p.bones[30].name,"clothes_pifeng_R_a_3_jnt");
 }
 inline bool SourceUpperCoatRelease(const ClothBoneProfile &p,int n) {
-  return n>=0&&n<p.boneCount&&SourceUpperCoatFront(p)&&p.bones[n].attribute==1;
+  return n>=0&&n<p.boneCount&&SourceUpperCoatFront(p)&&
+      (p.bones[n].attribute==1||n==1||n==8||n==28||n==35);
 }
 inline int SourceUpperCoatRoot(const ClothBoneProfile &p,int n) {
   if(!SourceUpperCoatFront(p))return -1;
-  for(int c=0;c<p.rootCount;++c)if(p.bones[p.roots[c]].parent==n)return c;
+  for(int c=0;c<p.rootCount;++c){int root=p.roots[c];while(p.bones[root].parent>=0)root=p.bones[root].parent;
+    if(root==n)return c;}
   return -1;
 }
 inline void SourceUpperCoatSelection(const ClothBoneProfile &p,int n,ClothBoneAsset &bone) {
   if(!SourceUpperCoatFront(p)||n<0||n>=p.boneCount)return;
   const int column=SourceUpperCoatRoot(p,n);
   if(column>=0){bone.attribute=1;bone.column=column;bone.depth=0;}
-  else if(bone.attribute){bone.attribute=2;++bone.depth;}
+  else {int root=n,depth=0;while(p.bones[root].parent>=0){root=p.bones[root].parent;++depth;}
+    const int c=SourceUpperCoatRoot(p,root);if(c>=0){bone.attribute=2;bone.column=c;bone.depth=depth;}}
 }
-inline int SourceUpperCoatPromoted(const ClothBoneProfile &p) {return SourceUpperCoatFront(p)?7:0;}
+inline int SourceUpperCoatPromoted(const ClothBoneProfile &p) {return SourceUpperCoatFront(p)?11:0;}
 inline bool SourceSeparatedCoat(const ClothBoneProfile &p) {
   if(!p.runtimeSeparatedCoat||!p.runtimeGenerated||p.loop||p.runtimeFixedForks||p.runtimeForkCoat||p.candidateAttributes||
       !p.bones||p.boneCount<12||p.boneCount>128||p.rootCount<4||p.rootCount>12||p.depth<3||p.depth>16||
@@ -78,12 +160,22 @@ inline bool SourceSeparatedCoat(const ClothBoneProfile &p) {
 }
 inline constexpr const char *InactiveCoatPrefab="956b1a30c1af649b824758d47b397c8d29caacddf7faf0081bb861ce40e4c960";
 inline constexpr const char *InactiveCoatSignature="8444f74cec8f46527eb829435f18dc3267cc9b4a8d4326256280f9234806b2c6";
+inline bool SourceInactiveCoatIdentity(const char *sha) {
+  return sha&&(!strcmp(sha,InactiveCoatPrefab)||
+      !strcmp(sha,"82b810a00ca4e0ca1a143e51451cdc2664627c0a4ea8f811bdfa732ce61021b4"));
+}
+inline bool SourceInactiveCoatVersion(const char *sha,const char *signature) {
+  if(!sha||!signature)return false;
+  return (!strcmp(sha,InactiveCoatPrefab)&&!strcmp(signature,InactiveCoatSignature))||
+      (!strcmp(sha,"82b810a00ca4e0ca1a143e51451cdc2664627c0a4ea8f811bdfa732ce61021b4")&&
+      !strcmp(signature,"f6bfac0858c1312a6af1dcac9099b37c483fdec30ebba187ecf874c5ff261e21"));
+}
 inline bool SourceInactiveCoat(const ClothBoneProfile &p) {
   if(!p.runtimeGenerated||!p.candidateAttributes||p.runtimeFixedForks||p.runtimeForkCoat||p.loop||
       !p.bones||p.boneCount!=24||p.rootCount!=6||p.depth!=4||!p.roots||!p.originalRoots||
       p.inputAnchorCount||p.sourceBranchCount||p.candidateIgnoredCount||p.ownershipCount||
       !p.prefabSha||!p.signature||!p.component||strcmp(p.component,"MC_Lifeng_Coat")||
-      strcmp(p.prefabSha,InactiveCoatPrefab)||strcmp(p.signature,InactiveCoatSignature))return false;
+      !SourceInactiveCoatVersion(p.prefabSha,p.signature))return false;
   const char *names[]{"L_skirtA_01_jnt","L_skirtB_01_jnt","L_skirtC_01_jnt","R_skirtA_01_jnt","R_skirtB_01_jnt","R_skirtC_01_jnt"};
   for(int c=0;c<6;++c) {
     if(p.originalRoots[c]!=c*4||!p.bones[c*4].name||strcmp(p.bones[c*4].name,names[c]))return false;
@@ -100,8 +192,7 @@ inline bool SourceForkCoatFront(const ClothBoneProfile &p) {
       !p.bones||p.boneCount!=70||p.rootCount!=5||p.depth!=6||!p.roots||!p.originalRoots||
       !p.nativeGraphOrder||p.nativeGraphCount<1||p.inputAnchorCount||p.sourceBranchCount||
       !p.prefabSha||!p.signature||!p.component||strcmp(p.component,"MC_Coat")||
-      strcmp(p.prefabSha,"4f8e69c8fc479d98e3a6df946e5c3d2e88cc6fc296669f6ffc5207ae1a63a314")||
-      strcmp(p.signature,"79c9b9bda399520e61eca22681b4085262ade5e8672e814873a04229908c9131"))return false;
+      !SourceForkCoatVersion(p.prefabSha,p.signature))return false;
   const int roots[]{60,44,27,0,17};for(int k=0;k<5;++k)if(p.roots[k]!=roots[k])return false;
   int fixed=0,move=0;for(int n=0;n<70;++n){fixed+=p.bones[n].attribute==1;move+=p.bones[n].attribute==2;}
   if(fixed!=9||move!=27)return false;
@@ -123,13 +214,26 @@ inline bool SourceForkCoatFront(const ClothBoneProfile &p) {
   return true;
 }
 inline bool SourceForkCoatRelease(const ClothBoneProfile &p,int n) {
-  return (n==1||n==18||n==45||n==61)&&SourceForkCoatFront(p);
+  return (n==1||n==17||n==18||n==45||n==60||n==61)&&SourceForkCoatFront(p);
 }
-inline int SourceCoatInputs(const ClothBoneProfile &p,int (&out)[16]) {
+inline bool SourceForkCoatRoot(const ClothBoneProfile &p,int n) {
+  return (n==16||n==59)&&SourceForkCoatFront(p);
+}
+inline void SourceForkCoatSelection(const ClothBoneProfile &p,int n,ClothBoneAsset &bone) {
+  if(!SourceForkCoatFront(p))return;
+  if(SourceForkCoatRoot(p,n)){bone.attribute=1;bone.depth=0;bone.column=p.bones[n+1].column;}
+  else {if(SourceForkCoatRelease(p,n))bone.attribute=2;
+    if(bone.attribute&&(bone.column==p.bones[17].column||bone.column==p.bones[60].column))++bone.depth;}
+}
+inline int SourceForkCoatPromoted(const ClothBoneProfile &p) {return SourceForkCoatFront(p)?2:0;}
+inline int SourceCoatInputs(const ClothBoneProfile &p,int (&out)[32]) {
+  if(SourceMingheCoatSelection(p)){int count=0;for(int n=0;n<p.boneCount;++n)
+      if(p.bones[n].attribute==1&&p.candidateAttributes[n]==2)out[count++]=n;return count;}
   if(SourceUpperCoatFront(p)){int count=0;for(int n=0;n<p.boneCount;++n)
       if(SourceUpperCoatRelease(p,n)||SourceUpperCoatRoot(p,n)>=0)out[count++]=n;return count;}
   if(SourceSeparatedCoat(p)){for(int k=0;k<p.releasedFixedCount;++k)out[k]=p.releasedFixed[k];return p.releasedFixedCount;}
-  if(SourceForkCoatFront(p)){out[0]=1;out[1]=18;out[2]=45;out[3]=61;return 4;}
+  if(SourceForkCoatFront(p)){int count=0;for(int n=0;n<p.boneCount;++n)
+      if(SourceForkCoatRelease(p,n)||SourceForkCoatRoot(p,n))out[count++]=n;return count;}
   if(SourceInactiveCoat(p)){int count=0;for(int n=16;n<24;++n)if(n%4)out[count++]=n;return count;}
   return 0;
 }

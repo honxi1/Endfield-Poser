@@ -1,5 +1,6 @@
 #pragma once
 #include "math/jelly_party.h"
+#include "math/jelly_scope.h"
 #include "game/roster.h"
 #include "game/mmd_audio.h"
 #include <future>
@@ -15,7 +16,6 @@ struct Target {
   bool rotationOwned=false;
   double spinAngle=0;
   float randomSign=1;
-  bool device=false;
   std::shared_ptr<GripReferences> refs;
 };
 struct Loaded {std::shared_ptr<const mmd::AudioClip> clip;std::string path,error;};
@@ -33,15 +33,14 @@ static int spinDirection=0;
 static ULONGLONG spinLast=0;
 static uint64_t spinSession=0;
 static float amplitude=.5f,period=.65f,volume=.7f;
+static bool bgmEnabled=false,bgmPlaying=false;
+static ULONGLONG bgmStarted=0;
+static std::string musicStatus;
 static ULONGLONG started=0,nextScan=0;
 static char music[4096]{};
 static std::string loadedPath,status=u8"果冻派对未开启";
 static size_t scanned=0,failed=0,restored=0;
 static void* getScene=nullptr;
-static void* rendererClass=nullptr;
-static void* getStatic=nullptr;
-static void* getBatched=nullptr;
-static size_t deviceScanned=0;
 static UINT_PTR CALLBACK DialogHook(HWND h,UINT msg,WPARAM,LPARAM) {
   if(msg==WM_INITDIALOG)dialog.store(GetParent(h));
   return 0;
@@ -82,6 +81,10 @@ static bool RestoreRotation(Target& t) {
   if(std::abs(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w)<.99999f)return false;
   t.rotationOwned=false;return true;
 }
+static void StopBgm() {
+  try {audio.stop();}catch(const std::exception& e){audio.close();musicStatus=u8"BGM 已停止："+std::string(e.what());}
+  bgmPlaying=false;
+}
 static void Restore() {
   restored=0;
   for(auto it=targets.begin();it!=targets.end();) {
@@ -93,25 +96,27 @@ static void Restore() {
       ++restored;it=targets.erase(it);
     }else {++failed;++it;}
   }
-  audio.stop();active=false;spinWanted=false;spinActive=false;startPending=false;rescanPending=false;
+  StopBgm();active=false;spinWanted=false;spinActive=false;startPending=false;rescanPending=false;
   Log("[JELLY] stopped, restored %zu visual transforms",restored);
 }
 static void Configure() {
   if(configured)return;configured=true;
   try {std::ifstream f(MmdConfigDirectory()/L"jelly-party.json");nlohmann::json j;
-    if(f){f>>j;auto path=j.value("music",std::string{});strncpy_s(music,path.c_str(),_TRUNCATE);}
-  }catch(...) {status=u8"音乐配置读取失败，可重新选择文件";}
+    if(f){f>>j;auto path=j.value("music",std::string{});strncpy_s(music,path.c_str(),_TRUNCATE);
+      bgmEnabled=j.value("bgm_enabled",false);const float saved=j.value("volume",.7f);
+      if(std::isfinite(saved))volume=(std::max)(0.f,(std::min)(1.f,saved));}
+  }catch(...) {musicStatus=u8"音乐配置读取失败，可重新选择文件";}
 }
 static void SaveMusic() {
   try {auto dir=MmdConfigDirectory();std::filesystem::create_directories(dir);
     std::ofstream f(dir/L"jelly-party.json",std::ios::binary);
-    f<<nlohmann::json({{"music",music}}).dump(2);
+    f<<nlohmann::json({{"music",music},{"bgm_enabled",bgmEnabled},{"volume",volume}}).dump(2);
   }catch(...) {Log("[JELLY] could not save local music selection");}
 }
 static void Load(bool browse) {
-  if(loading||active)return;
+  if(loading)return;
   Configure();const std::string requested=music;HWND owner=g_gameHwnd;
-  cancel.store(false);loading=true;status=u8"正在打开音乐…";
+  cancel.store(false);loading=true;musicStatus=u8"正在打开音乐…";
   loader=std::async(std::launch::async,[requested,browse,owner]() {
     Loaded result;
     try {
@@ -140,11 +145,6 @@ static bool HasSelectedAncestor(void* transform,const std::unordered_set<void*>&
   }
   return false;
 }
-static bool QueryBool(void* method,void* object,bool& value) {
-  if(!method||!UnityObjAlive(object))return false;
-  void* result=Invoke(method,object);if(!result)return false;
-  value=*(bool*)((char*)result+16);return true;
-}
 // UI animators and world-space UI belong to the interface, never the party.
 static bool IsInterface(void* transform) {
   static void* canvas=nullptr;static void* rect=nullptr;
@@ -158,33 +158,24 @@ static bool IsInterface(void* transform) {
   }
   return UnityObjAlive(transform); // an unbounded hierarchy is not admitted
 }
-static bool ContainsSelected(void* transform,const std::unordered_set<void*>& selected) {
-  std::unordered_set<void*> parent{transform};
-  for(void* child:selected)if(child==transform||HasSelectedAncestor(child,parent))return true;
-  return false;
-}
-static void* DeviceVisualRoot(void* transform) {
-  void* original=transform;
-  // The closest instantiated prefab groups the device's visual pieces, rather
-  // than selecting the map or a shared factory parent higher in the hierarchy.
-  for(int depth=0;depth<12&&UnityObjAlive(transform);++depth) {
-    void* go=Invoke(g_component_get_gameObject,transform);char name[256]{};
-    RosterGoName(go,name,sizeof(name));
-    if(strstr(name,"(Clone)"))return transform;
-    transform=Invoke(g_transform_get_parent,transform);
-  }
-  return original;
+static bool CharacterTarget(void* transform) {
+  if(!UnityObjAlive(transform)||IsInterface(transform))return false;
+  RosterChar candidate{};RosterWalkParents(transform,candidate);
+  if(candidate.parentCount<3)return false;
+  // CharacterAnimationComponent is an Entity record, not a Unity component.
+  // Inspect the actual visual-model components, as the roster scanner does.
+  RosterCollectComps(candidate.parentGos[0],candidate);
+  bool component=false;
+  for(int i=0;i<candidate.compCount;++i)
+    if(poser_jelly_scope::VisualComponent(candidate.comps[i])){component=true;break;}
+  return poser_jelly_scope::Character(candidate.parents[0],candidate.parents[1],candidate.parents[2],component);
 }
 static void Scan() {
-  ResolveRosterApi();scanned=0;deviceScanned=0;
+  ResolveRosterApi();scanned=0;
   if(!getScene) {
     size_t count=0;void* domain=il2cpp_domain_get();
     void** assemblies=il2cpp_domain_get_assemblies(domain,&count);
-    if(void* cls=FindClass("UnityEngine","GameObject",assemblies,count)) {
-      getScene=FindMethod(cls,"get_scene",0);getStatic=FindMethod(cls,"get_isStatic",0);
-    }
-    rendererClass=FindClass("UnityEngine","Renderer",assemblies,count);
-    if(rendererClass)getBatched=FindMethod(rendererClass,"get_isPartOfStaticBatch",0);
+    if(void* cls=FindClass("UnityEngine","GameObject",assemblies,count))getScene=FindMethod(cls,"get_scene",0);
   }
   if(!getScene)return;
   if(!g_rosterFindAll||!g_rosterAnimatorClass||!il2cpp_gchandle_new||!g_transform_get_parent)return;
@@ -192,10 +183,10 @@ static void Scan() {
   if(!type)return;void* args[]={type};void* arr=Invoke(g_rosterFindAll,nullptr,args);
   if(!arr)return;int n=*(int*)((char*)arr+IL2CPP_ARRAY_LEN);
   if(n<0||n>65536)return;void** items=(void**)((char*)arr+IL2CPP_ARRAY_DATA);
-  struct Candidate{void* transform;void* go;bool device=false;};std::vector<Candidate> candidates;
+  struct Candidate{void* transform;void* go;};std::vector<Candidate> candidates;
   std::unordered_set<void*> selected;
   for(auto& t:targets)if(UnityObjAlive(t.transform))selected.insert(t.transform);
-  for(int i=0;i<n&&selected.size()<1024;++i) {
+  for(int i=0;i<n;++i) {
     void* animator=items[i];if(!UnityObjAlive(animator))continue;
     void* go=Invoke(g_component_get_gameObject,animator);if(RosterGoActive(go)!=1)continue;
     // Unity Scene is a value type containing its integer handle. Prefab assets
@@ -203,38 +194,14 @@ static void Scan() {
     void* scene=Invoke(getScene,go);
     if(!scene||*(int*)((char*)scene+16)==0)continue;
     void* transform=SafeGetComponentTransform(animator);
-    if(!UnityObjAlive(transform)||IsInterface(transform))continue;
+    if(!CharacterTarget(transform))continue;
     ++scanned;if(!selected.insert(transform).second)continue;
     candidates.push_back({transform,go});
-  }
-  if(rendererClass&&getStatic&&getBatched) {
-    void* rt=il2cpp_type_get_object(il2cpp_class_get_type(rendererClass));
-    if(rt) {
-      void* rendererArgs[]={rt};void* renderers=Invoke(g_rosterFindAll,nullptr,rendererArgs);
-      int count=renderers?*(int*)((char*)renderers+IL2CPP_ARRAY_LEN):0;
-      void** data=renderers?(void**)((char*)renderers+IL2CPP_ARRAY_DATA):nullptr;
-      if(count>=0&&count<=65536)for(int i=0;i<count&&selected.size()<1024;++i) {
-        void* renderer=data[i];if(!UnityObjAlive(renderer))continue;
-        void* go=Invoke(g_component_get_gameObject,renderer);
-        if(RosterGoActive(go)!=1)continue;
-        bool staticObject=false,batched=false;
-        if(!QueryBool(getStatic,go,staticObject)||staticObject||!QueryBool(getBatched,renderer,batched)||batched)continue;
-        void* scene=Invoke(getScene,go);if(!scene||*(int*)((char*)scene+16)==0)continue;
-        void* transform=SafeGetComponentTransform(renderer);if(!UnityObjAlive(transform))continue;
-        if(IsInterface(transform)||selected.count(transform)||HasSelectedAncestor(transform,selected))continue;
-        ++deviceScanned;
-        transform=DeviceVisualRoot(transform);
-        if(!UnityObjAlive(transform)||IsInterface(transform)||HasSelectedAncestor(transform,selected)||ContainsSelected(transform,selected))continue;
-        void* rootGo=Invoke(g_component_get_gameObject,transform);
-        if(!selected.insert(transform).second)continue;
-        candidates.push_back({transform,rootGo,true});
-      }
-    }
   }
   // If a newly discovered parent owns an existing child, hand the visual
   // scaling lease to the parent after restoring that child's original scale.
   for(auto it=targets.begin();it!=targets.end();) {
-    if(IsInterface(it->transform)||HasSelectedAncestor(it->transform,selected)) {
+    if(!CharacterTarget(it->transform)||HasSelectedAncestor(it->transform,selected)) {
       if(!RestoreRotation(*it)||!ScaleWrite(it->transform,it->scale)){++failed;++it;continue;}
       it=targets.erase(it);
     }else ++it;
@@ -243,32 +210,31 @@ static void Scan() {
   for(auto& c:candidates) {
     if(HasSelectedAncestor(c.transform,selected))continue;
     Vec3 baseline;if(!ScaleRead(c.transform,baseline))continue;
-    Target t;t.transform=c.transform;t.go=c.go;t.scale=baseline;t.device=c.device;
+    Target t;t.transform=c.transform;t.go=c.go;t.scale=baseline;
     t.refs=std::make_shared<GripReferences>();
     for(void* obj:{c.transform,c.go}) {
       uint32_t handle=il2cpp_gchandle_new(obj,false);
       if(handle)t.refs->handles.push_back(handle);
     }
     if(t.refs->handles.size()==2) {
-      if(c.device){char name[256]{};RosterGoName(c.go,name,sizeof(name));Log("[JELLY] device/prop visual target: %s",name);}
       targets.push_back(std::move(t));
     }
   }
   static size_t lastCount=0;
-  if(lastCount!=targets.size()){lastCount=targets.size();Log("[JELLY] scanned %zu animators + %zu device renderers; tracking %zu transforms",scanned,deviceScanned,targets.size());}
+  if(lastCount!=targets.size()||targets.empty()){lastCount=targets.size();Log("[JELLY] character-only scan: %zu admitted character models; tracking %zu transforms",scanned,targets.size());}
 }
 static void Tick() {
   Configure();
   if(loading&&loader.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
     auto result=loader.get();loading=false;
-    if(!result.error.empty())status=u8"音乐加载失败："+result.error;
-    else if(result.clip){audio.setClip(result.clip);loadedPath=result.path;
-      strncpy_s(music,result.path.c_str(),_TRUNCATE);SaveMusic();status=u8"音乐已就绪，点击开始派对";}
-    else status=u8"已取消音乐选择";
+    if(!result.error.empty())musicStatus=u8"音乐加载失败："+result.error;
+    else if(result.clip){audio.setClip(result.clip);bgmPlaying=false;loadedPath=result.path;
+      strncpy_s(music,result.path.c_str(),_TRUNCATE);SaveMusic();musicStatus=u8"音乐已就绪，可勾选启用 BGM";}
+    else musicStatus=u8"已取消音乐选择";
   }
   if(stopPending){stopPending=false;Restore();status=TargetsEmpty()?u8"已停止，缩放与朝向已恢复":u8"部分模型恢复失败，请再次点击停止复原";}
   if(startPending) {
-    startPending=false;if(!audio.clip()){status=u8"请先载入本地音乐";return;}
+    startPending=false;
     const bool keepSpin=spinWanted;
     Restore();
     if(!TargetsEmpty()){status=u8"请先停止并完成模型复原";return;}
@@ -298,7 +264,7 @@ static void Tick() {
   spinLast=now;
   auto sample=poser_jelly_math::Sample(double(now-started)*.001,amplitude,period);
   for(auto it=targets.begin();it!=targets.end();) {
-    if(!UnityObjAlive(it->transform)||RosterGoActive(it->go)!=1) {
+    if(!UnityObjAlive(it->transform)||RosterGoActive(it->go)!=1||!CharacterTarget(it->transform)) {
       if(UnityObjAlive(it->transform)&&(!RestoreRotation(*it)||!ScaleWrite(it->transform,it->scale))) {
         ++failed;Restore();status=u8"模型恢复失败，请点击停止复原";return;
       }
@@ -323,11 +289,15 @@ static void Tick() {
     }
     ++it;
   }
-  if(!active){status=u8"角色自转中";return;}
-  try {mmd::Timeline timeline;timeline.state=mmd::PlayState::Playing;
-    timeline.seconds=std::fmod(double(now-started)*.001,audio.clip()->duration());
+  if(!active)status=u8"角色自转中";
+  const auto clip=audio.clip();const double duration=clip?clip->duration():0;
+  if(!poser_jelly_math::MusicReady(bgmEnabled,duration)){StopBgm();return;}
+  try {
+    if(!bgmPlaying){bgmStarted=now;bgmPlaying=true;}
+    mmd::Timeline timeline;timeline.state=mmd::PlayState::Playing;
+    timeline.seconds=std::fmod(double(now-bgmStarted)*.001,duration);
     audio.sync(timeline,true,true,0,volume);
-  }catch(const std::exception& e){Restore();status=u8"音乐播放失败："+std::string(e.what());}
+  }catch(const std::exception& e){bgmEnabled=false;bgmPlaying=false;audio.close();musicStatus=u8"BGM 播放失败，角色效果继续："+std::string(e.what());}
 }
 static void Shutdown() {
   cancel.store(true);if(HWND h=dialog.load())PostMessageW(h,WM_CLOSE,0,0);
@@ -337,16 +307,20 @@ static void Shutdown() {
 static void Draw() {
   if(!ImGui::CollapsingHeader(u8"彩蛋：果冻派对"))return;
   ImGui::TextWrapped(u8"实验性彩蛋，仅供娱乐，可能存在 bug。部分模型可能不跟随或与其他功能冲突；异常时请停止并全部复原，必要时重启游戏。");
-  Configure();ImGui::TextWrapped(u8"场上活动模型一起伸缩回弹，包括队友、NPC、敌人，也可能包含道具与特效。停止后恢复原始缩放。");
-  ImGui::BeginDisabled(loading||active);
+  Configure();ImGui::TextWrapped(u8"仅确认身份的角色模型参与自转和回弹；门、地形、机关、设备、道具与特效不参与。停止后恢复缩放与朝向。");
+  ImGui::BeginDisabled(loading);
   ImGui::InputText(u8"本地音乐",music,sizeof(music));
   if(ImGui::Button(u8"选择音乐文件"))Load(true);
   ImGui::SameLine();if(ImGui::Button(u8"载入音乐"))Load(false);
   ImGui::EndDisabled();
   ImGui::SliderFloat(u8"果冻幅度",&amplitude,.1f,.6f,"%.2f");
   ImGui::SliderFloat(u8"回弹周期（秒）",&period,.2f,3,"%.2f");
-  ImGui::SliderFloat(u8"派对音量",&volume,0,1,"%.2f");
-  ImGui::BeginDisabled(loading||active||!audio.clip()||(!TargetsEmpty()&&!spinActive));
+  if(ImGui::Checkbox(u8"启用 BGM（可选）",&bgmEnabled))SaveMusic();
+  int percent=int(volume*100.f+.5f);
+  if(ImGui::SliderInt(u8"BGM 音量",&percent,0,100,"%d%%")){volume=percent*.01f;SaveMusic();}
+  if(!audio.clip())ImGui::TextDisabled(u8"未载入音乐，仍可直接启动回弹或自转。");
+  if(!musicStatus.empty())ImGui::TextWrapped("%s",musicStatus.c_str());
+  ImGui::BeginDisabled(active||(!TargetsEmpty()&&!spinActive));
   if(ImGui::Button(u8"开始果冻派对"))startPending=true;
   ImGui::EndDisabled();ImGui::SameLine();
   if(ImGui::Button(u8"停止并全部复原"))stopPending=true;
@@ -355,9 +329,7 @@ static void Draw() {
   ImGui::SliderFloat(u8"自转速度（度／秒）",&spinSpeed,0,360,"%.0f");
   ImGui::TextWrapped(u8"随机正反转在每个模型开始自转时选定方向，期间保持固定；关闭自转恢复原朝向。自转可单独开启，无需音乐。");
   ImGui::TextWrapped("%s",status.c_str());
-  size_t devices=0;for(const auto& t:targets)if(t.device)++devices;
-  ImGui::TextDisabled(u8"活动目标：%zu，设备／道具：%zu",targets.size(),devices);
-  if(ImGui::Button(u8"重新扫描设备"))rescanPending=true;
+  ImGui::TextDisabled(u8"角色目标：%zu",targets.size());
   ImGui::TextWrapped(u8"音乐仅从本机播放，不随发布包分发。隐藏面板不会停止派对。");
 }
 }

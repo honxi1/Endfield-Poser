@@ -142,7 +142,7 @@ static __declspec(noinline) void __fastcall ClothNativeWeightWriter(void *obj, f
   if (!original)
     return;
   std::unique_lock<std::recursive_mutex> poseLock(g_poseMutex, std::try_to_lock);
-  const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+  const uintptr_t caller = reinterpret_cast<uintptr_t>(POSER_HOOK_CALLER());
   if (!poseLock.owns_lock() || !ClothOnMainThread()) {
     const bool observe=ClothOnMainThread()&&!s_clothWeightCommandDepth;
     original(obj,requested,method);

@@ -1,0 +1,71 @@
+AwakenCore
+Copyright (c) 2026 honxi1
+
+Program license — AGPL-3.0-only
+
+Except for the separately licensed material below, honxi1 licenses the
+original code and documentation in this engine snapshot under the GNU
+Affero General Public License, version 3 only, as published by the Free
+Software Foundation. You may redistribute and modify the program under
+those terms. It comes WITHOUT ANY WARRANTY, including the implied warranties
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+This covers the solver, protocol handlers, interaction and performance
+implementations, native code, internal headers, tools, tests, and examples
+outside the MIT list. It includes the original runtime code distributed in
+the DLLs, import libraries and executables. The full license accompanies
+the source and both Windows SDKs in licenses/Endfield-Poser-AGPL-3.0.txt.
+The standalone pose-solver package carries the same text in LICENSE.
+
+SDK materials — MIT
+
+The following files are available separately under the MIT License
+(licenses/AwakenCore-SDK-MIT.txt). The MIT grant is limited to the
+listed materials. The runtime remains under AGPL-3.0-only.
+
+Source tree
+  sdk/awaken.h
+  sdk/example.c
+  sdk/README.md
+  sdk/performance/awaken_performance.h
+  sdk/performance/AwakenPerformance.cs
+  sdk/performance/example.c
+  sdk/performance/README.md
+  docs/grab-v1.md
+  docs/performance.md
+  examples/performance/frame.mjs
+  examples/interaction.mjs
+
+Corresponding files in the two Windows SDK archives, where present
+  include/awaken.h
+  include/awaken_performance.h
+  bindings/AwakenPerformance.cs
+  example.c
+  README.md
+  docs/performance.md
+  examples/performance/frame.mjs
+  examples/waist.json (generated from the example)
+
+Historical material — MIT
+
+The following files retain the MIT License of npc-runtime contributors,
+including the path or comment updates in this snapshot. In the source
+tree and the body SDK see licenses/npc-runtime-MIT.txt.
+
+  shared/hand-tween.mjs
+  pose-solver/src/scene/demo.mjs
+  pose-solver/src/motion/fall-reference.mjs
+
+Retain the same MIT notice for inherited portions of other solver files
+and the command-line adapter. The AGPL applies to the combined program
+and honxi1's new implementation. Previously granted permissions continue
+to apply to the material they cover.
+
+Other components and data
+
+Upstream copyright, attribution and license terms remain in effect.
+The code license does not relicense third-party libraries, CMU reference
+data or the seven motion clips in pose-solver/src/three-adapter/motion-data.mjs.
+The original decoder code is covered by AGPL-3.0-only. See NOTICE.md and
+pose-solver/src/three-adapter/MOTION_NOTICES.md in the source tree, or
+THIRD_PARTY_NOTICES.md and SOURCE.md in each Windows SDK.

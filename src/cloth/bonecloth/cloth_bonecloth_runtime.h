@@ -1,5 +1,8 @@
 #pragma once
 #include "math/cloth_preparation_budget.h"
+#include "../native/cloth_native_profile_1125.h"
+#include "../native/cloth_contact_native_profile.h"
+#include "../native/cloth_optional_native_profile.h"
 #include <chrono>
 static cloth_schedule::PreparationBudget s_clothPreparationBudget;
 static bool ClothPreparationTurn() {
@@ -34,8 +37,8 @@ static char s_clothDisplayIssue[128]{};
 static uint64_t s_clothDisplaySubmissions=0;
 static int s_clothDisplayReportFrame=-1000;
 static eiem_cloth_cache::Catalog s_clothBoneCache;
-static const char *s_clothBoneCatalogSource="built-in";
-static std::vector<const ClothBoneProfile*> s_clothBoneCatalog(std::begin(ClothBoneProfiles),std::end(ClothBoneProfiles));
+static const char *s_clothBoneCatalogSource="unavailable";
+static std::vector<const ClothBoneProfile*> s_clothBoneCatalog;
 struct ClothBoneReference {
   ClothRef bone{},parent{};
   eiem_cloth_rebuild::ReferencePose expected{};
@@ -43,6 +46,7 @@ struct ClothBoneReference {
   Quaternion rotation{}, savedRotation{};
   Vector3 inputPosition{},inputScale{};Quaternion inputRotation{};
   bool inputCaptured=false;
+  bool seedCollapsedScale=false;
   bool touched=false;
 };
 struct ClothBoneRendererRef {
@@ -90,6 +94,11 @@ struct ClothBoneRuntime {
   ClothBoneOwnedState owned{};
   bool ribbonDampingConfigured=false,ribbonDampingConfirmed=false;
   float ribbonDamping=0,ribbonDampingCurve[16]{};
+  bool sleeveNativeConfigured=false;
+  ClothSleeveMaterial sleeveNativeMaterial{},sleevePmxMaterial{};
+  bool mingheRadiusConfigured=false;
+  uint32_t mingheRadiusSource=0,mingheRadiusCandidate=0;
+  float mingheRadiusOriginal[16]{},mingheRadiusExpected[16]{};
   ClothBonePrebuildState prebuild{};
   ClothBoneLocalState local{};
   eiem_cloth_rebuild::Transaction tx{};
@@ -119,6 +128,8 @@ struct ClothBoneRuntime {
   std::vector<ClothBoneSharedTeam> sharedTeams;
   std::vector<ClothBoneAttachment> attachments;
   std::vector<ClothBoneAdditionalCollider> additionalColliders;
+  ClothCalfShapes calfColliders;
+  bool calfCleanup=false;
   std::vector<ClothBoneNativeProducer> nativeProducers;
   std::vector<ClothBoneOwnershipRef> ownership;
   std::vector<ClothBoneExcludedRef> originalExcluded;
@@ -140,6 +151,7 @@ struct ClothBoneRuntime {
   bool graph[3]{},graphChecked[3]{},reference[3]{};
   uint64_t cpuSamples=0;
   double cpuTotal=0,cpuMax=0;
+  uint64_t bindingAudits=0,bindingQueries=0,bindingReads=0;
   bool teamModeConfirmed=false;
   unsigned teamModeReads=0;
   int modeFrame=-1;
@@ -168,7 +180,7 @@ static const char *ClothBoneSourceLabel(const ClothBoneProfile *p) {
 }
 static int ClothBoneAppliedKind(const ClothBoneRuntime &s,const eiem_cloth::Owner &owner) {
   if(!s.profile||!(s.owner==owner)||!s.pending||!s.lease||s.failed||s.stopRequested||s.tx.cancelled||
-      s.local.cleanup||s.supportCleanup||s.tx.phase!=eiem_cloth_rebuild::Phase::Active||s.team[1]<=0||
+      s.local.cleanup||s.supportCleanup||s.calfCleanup||s.tx.phase!=eiem_cloth_rebuild::Phase::Active||s.team[1]<=0||
       (s.local.requested&&!s.local.published))return 0;
   return ClothBoneSourceKind(s.profile);
 }
@@ -176,6 +188,7 @@ struct ClothActorBones {
   std::array<ClothBoneRuntime,eiem_cloth_rebuild::BatchCapacity> slots{};
   int context=0,count=1,mutating=-1;
   bool dispatching=false,deferred=false,resolved=false,noMatch=false;
+  std::set<std::string> incompatibleComponents;
   std::vector<const ClothBoneProfile*> fallbacks;
 };
 static ClothActorBank<ClothActorBones> s_ClothActorBones;
@@ -292,6 +305,13 @@ static bool ClothBoneMethodFingerprint(const char *type,const char *name,const c
   auto cls=SurfaceClass("BeyondDynamicBone",type);
   auto method=isStatic?(second?nullptr:ClothMethod(cls,name,result,argument,true)):SurfaceMethod(cls,name,result,argument,second);
   auto code=method ? *reinterpret_cast<const unsigned char **>(method):nullptr;
+  if(s_clothInputBoundary163||s_clothInputBoundary1125) {
+    const auto *profile=s_clothInputBoundary1125?poser_cloth_boundary::FindRequiredMethod1125(type,name):
+        poser_cloth_boundary::FindRequiredMethod163(type,name);
+    const bool ok=profile&&poser_cloth_boundary::MappedMethodProfile(hGA,code,*profile);
+    if(!ok)Log("[CLOTH-BONE-ABI] profile=%s type=%s method=%s status=unconfirmed",s_clothInputBoundary1125?"1125":"1.6.3",type,name);
+    return ok;
+  }
   const auto actual=code ? eiem_cloth_input::Fingerprint(code,bytes):0;
   if(!code || actual!=fingerprint) Log("[CLOTH-BONE-ABI] type=%s method=%s bytes=%zu actual=%llx expected=%llx",type,name,bytes,
       (unsigned long long)actual,(unsigned long long)fingerprint);
@@ -304,6 +324,13 @@ static bool ClothBoneCaptureABI() {
   if(!method || !SurfaceMethod(SurfaceClass("BeyondDynamicBone","BeyondBoneCloth"),"DisposeTeleportResources","System.Void") ||
       !SurfaceMethod(SurfaceClass("BeyondDynamicBone","ClothProcess"),"Dispose","System.Void") ||
       !CollisionEnumValue(SurfaceClass("Unity.Jobs.LowLevel.Unsafe","ScheduleMode"),"Run",run) || run!=0) return false;
+  if(s_clothInputBoundary163||s_clothInputBoundary1125)for(const auto &profile:
+      s_clothInputBoundary1125?poser_cloth_boundary::RequiredSupport1125:poser_cloth_boundary::RequiredSupport163) {
+    auto code=reinterpret_cast<const unsigned char*>(uintptr_t(hGA)+profile.rva);
+    if(!poser_cloth_boundary::MappedMethodProfile(hGA,code,profile)) {
+      Log("[CLOTH-BONE-ABI] profile=%s producer=%s status=unconfirmed",s_clothInputBoundary1125?"1125":"1.6.3",profile.name);return false;
+    }
+  }
   return ClothBoneMethodFingerprint("VirtualMesh","ImportBoneType","System.Void","BeyondDynamicBone.RenderSetupData",12628,0x229ddc69cf1e43d9ULL,"System.Int32[]") &&
       ClothBoneMethodFingerprint("RenderSetupData","ReadTransformInformation","System.Void","System.Boolean",7010,0xaf84fc0d450cedc0ULL) &&
       ClothBoneMethodFingerprint("BeyondBoneCloth","Initialize","System.Void",nullptr,62,0x1e6b802ad034a390ULL) &&
@@ -317,6 +344,27 @@ static int ClothBoneIndex(void *t) {
   return -1;
 }
 #include "cloth_bonecloth_input_anchor.h"
+// A runtime terminal cloth bone can have a fully collapsed visible scale.
+// Derive a usable reference without changing that visible state. Only native
+// Initialize receives the source scale, inside the existing pose transaction.
+static bool ClothBoneReferenceWorld(int index,void *bone,Vector3 position,Quaternion rotation,
+    Vector3 scale,eiem_cloth_surface::OutputMatrix &world,bool &collapsed) {
+  collapsed=false;
+  if(!SurfaceOutputMatrix(bone,world))return false;
+  if(scale.x!=0||scale.y!=0||scale.z!=0)return true;
+  const auto &s=ClothBoneState();
+  if(!s.profile||index<0||index>=s.profile->boneCount)return false;
+  for(int n=0;n<s.profile->boneCount;++n)if(s.profile->bones[n].parent==index)return false;
+  int children=-1;
+  eiem_cloth_surface::OutputMatrix parent{},reference{};
+  if(!ClothValue(SurfaceMethod(g_transformClass,"get_childCount","System.Int32"),bone,children)||
+      !SurfaceOutputMatrix(CollisionParent(bone),parent))return false;
+  const auto source=s.profile->bones[index].scale;
+  const double p[]{position.x,position.y,position.z};
+  const float q[]{rotation.x,rotation.y,rotation.z,rotation.w},visible[]{scale.x,scale.y,scale.z},authored[]{source.x,source.y,source.z};
+  if(!eiem_cloth_rebuild::CollapsedLeafReference(world,parent,children,p,q,visible,authored,reference))return false;
+  world=reference;collapsed=true;return true;
+}
 #include "cloth_bonecloth_prebuild.h"
 static bool ClothBoneReadReference(void *process,bool capture) {
   auto &state=ClothBoneState();
@@ -357,6 +405,18 @@ static bool ClothBoneReadReference(void *process,bool capture) {
     Vector3 lp{},wp{},scale{}; Quaternion lq{},wq{};
     memcpy(&lp,local.data()+12*n,12); memcpy(&wp,positions.data()+12*n,12);
     memcpy(&lq,localQ.data()+16*n,16); memcpy(&wq,rotations.data()+16*n,16); memcpy(&scale,scales.data()+12*n,12);
+    Vector3 live{},localScale{};Quaternion liveRotation{};bool collapsed=false;
+    if(capture) {
+      if(!SurfaceVisiblePose(t,live,liveRotation,localScale))return false;
+      if(localScale.x==0&&localScale.y==0&&localScale.z==0) {
+        eiem_cloth_surface::OutputMatrix world{},cloth{};double normalized[3]{};
+        if(!ClothBoneReferenceWorld(b,t,live,liveRotation,localScale,world,collapsed)||!collapsed||
+            !SurfaceOutputMatrix(ClothTarget(s.transform),cloth)||
+            !eiem_cloth_rebuild::PrebuildReferenceScale(s.referenceInverse,cloth,world,normalized,s.profile->Passive(b)))return false;
+        scale={float(normalized[0]),float(normalized[1]),float(normalized[2])};
+        Log("[CLOTH-BONE-COLLAPSED] component=%s bone=%s source=setup terminalConfirmed=1 temporaryReferenceScale=1 visibleScalePreserved=1",s.profile->component,name);
+      }
+    }
     double worldQ[]{wq.x,wq.y,wq.z,wq.w};
     if(!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
         !eiem_cloth_rebuild::UnitQuaternion(worldQ) ||
@@ -370,10 +430,9 @@ static bool ClothBoneReadReference(void *process,bool capture) {
         Log("[CLOTH-BONE-REFERENCE-MISMATCH] bone=%s parent=%s expectedParent=%s cachedLocal=%g,%g,%g cachedRotation=%g,%g,%g,%g",
             name,pn,expected,lp.x,lp.y,lp.z,lq.x,lq.y,lq.z,lq.w); return false;
       }
-      Vector3 live{},localScale{}; Quaternion liveRotation{};
-      if(!SurfaceVisiblePose(t,live,liveRotation,localScale) ||
+      if(!collapsed && (
           !(s.profile->Passive(b)?eiem_cloth_rebuild::PositiveAxes(localScale.x,localScale.y,localScale.z):eiem_collision::UniformPositive(CollisionV(localScale))) ||
-          fabsf(localScale.x-asset.scale.x)>.0001f || fabsf(localScale.y-asset.scale.y)>.0001f || fabsf(localScale.z-asset.scale.z)>.0001f) {
+          fabsf(localScale.x-asset.scale.x)>.0001f || fabsf(localScale.y-asset.scale.y)>.0001f || fabsf(localScale.z-asset.scale.z)>.0001f)) {
         Log("[CLOTH-BONE-REFERENCE-MISMATCH] bone=%s localScale=%g,%g,%g expectedScale=%g,%g,%g",name,
             localScale.x,localScale.y,localScale.z,asset.scale.x,asset.scale.y,asset.scale.z); return false;
       }
@@ -430,7 +489,10 @@ static bool ClothBoneGraph(void *process,bool original,bool capture=false) {
     void *t=nullptr,*args[]{&ix}; if(!ClothInvoke(get,container,args,t)) return false;
     int b=ClothBoneIndex(t); if(b<0 || b>=profile->boneCount || size_t(b)>=seen.size() || seen[b] || (original&&profile->OutsideOriginal(b))) return false; seen[b]=true; bones.push_back(b);
     const auto &asset=profile->bones[b]; int attr=asset.attribute;
-    if((attrs[n]&~triangle)!=(attr==1?fixed:attr==2?move:0) || (!original && !attr)) return false;
+    if((attrs[n]&~triangle)!=(attr==1?fixed:attr==2?move:0) || (!original && !attr)) {
+      Log("[CLOTH-BONE-GRAPH-REFUSED] component=%s original=%d reason=particle-attribute bone=%s parent=%s particle=%zu expected=%d actual=0x%x fixed=0x%x move=0x%x triangle=0x%x candidatePassive=%d originalUnchanged=%d",
+          profile->component,original,asset.name,asset.parentName,n,attr,attrs[n],fixed,move,triangle,profile->Passive(b),capture);return false;
+    }
     labels.push_back({asset.column,asset.depth});
   }
   std::vector<std::array<int,2>> edges;
@@ -445,7 +507,9 @@ static bool ClothBoneGraph(void *process,bool original,bool capture=false) {
       std::vector<std::array<int,2>> expected;
       for(int b=0;b<profile->boneCount;++b) if(profile->bones[b].parent>=0 && !profile->OutsideOriginal(b) && !profile->OutsideOriginal(profile->bones[b].parent))
         expected.push_back({profile->bones[b].parent,b});
-      if(!eiem_cloth_surface::SameSimplices(edges,expected)) return false;
+      if(!eiem_cloth_surface::SameSimplices(edges,expected)) {
+        Log("[CLOTH-BONE-GRAPH-REFUSED] component=%s original=1 reason=source-parent-lines expected=%zu actual=%zu originalUnchanged=1",profile->component,expected.size(),edges.size());return false;
+      }
       s.oldLines=edges; return true;
     }
     return eiem_cloth_surface::SameSimplices(edges,s.oldLines);
@@ -543,6 +607,10 @@ static void ClothBoneDropReferences() {
   s_clothPreparationBudget.cancel(s_clothActorIndex);
   auto &s=ClothBoneState();
   if(s.owned.gameObject.handle){s.stopRequested=true;s.pending=true;return;}
+  if(!s.calfColliders.empty()&&(!s_clothSurfaceAtBoundary||s_clothInputUpdateDepth!=1||!ClothCalfRelease(s.calfColliders,s.team[1]))) {
+    s.calfCleanup=true;s.pending=true;ClothBoneNote("calf-colliders-awaiting-native-retirement");return;
+  }
+  s.calfCleanup=false;
   s_clothLayerGate.Clear();
   s_clothDisplayView.Revoke();
   s_clothFinishView.Revoke();s_clothFinishChain.Clear();
@@ -625,6 +693,8 @@ static bool ClothBoneAttributes(void *data2,bool candidate=false) {
 }
 static bool ClothBoneLocalDistanceConfigure(void *data,void *original,float stiffness);
 static bool ClothBoneLocalDistanceParameters(void *box,float (&curve)[16],float &attenuation);
+static bool ClothBoneDampingParameters(void *data,float (&curve)[16]);
+#include "cloth_bonecloth_sleeve_policy.h"
 #include "cloth_bonecloth_coat_policy.h"
 #include "cloth_bonecloth_elastic.h"
 #include "cloth_bonecloth_support_policy.h"
@@ -650,8 +720,8 @@ static bool ClothBoneLocalDistanceConfigure(void *data,void *original,float stif
   if(!ClothField(oldConstraint,"stiffness",curveType,afterCurve) || afterCurve!=oldCurve ||
       !ClothField(oldCurve,"value","System.Single",afterValue) || afterValue!=oldValue ||
       !ClothField(oldCurve,"useCurve","System.Boolean",afterUse) || afterUse!=oldUse) return false;
-  Log("[CLOTH-BONE-LOCAL] stage=distance-policy-configured sourceValue=%g sourceUseCurve=%d candidateValue=%g candidateUseCurve=0 originalCurveUntouched=1 nativeParameterReadbackPending=1",
-      oldValue,int(oldUse),stiffness);
+  Log("[CLOTH-BONE-LOCAL] stage=distance-policy-configured sourceValue=%g sourceUseCurve=%d candidateValue=%g candidateUseCurve=%d candidateTip=%g originalCurveUntouched=1 nativeParameterReadbackPending=1",
+      oldValue,int(oldUse),stiffness,0,stiffness);
   return true;
 }
 static bool ClothBoneContactColliderPolicy();
@@ -676,6 +746,7 @@ static bool ClothBoneLongPanelRadiusConfigure(void *data,void *original) {
   return true;
 }
 static bool ClothBonePrebuildOmittedIdentity(bool capture);
+#include "cloth_bonecloth_minghe_policy.h"
 static bool ClothBoneConfigure() {
   auto &s=ClothBoneState(); const auto *profile=&ClothBoneCandidate(s);
   if(s.local.requested && s.local.recipe && s.local.recipe->sourceApronFit && !ClothBoneApronPointBody(s))
@@ -697,6 +768,10 @@ static bool ClothBoneConfigure() {
   if(s.contactConsumer>=0 && !SurfaceScalar(data,"animationPoseRatio","System.Single",0.0f))return false;
   if(!ClothBoneSurfaceBendingConfigure(data,CollisionGc(s.data)))
     return ClothBoneReject("native-surface-bending-policy-unconfirmed-original-unchanged");
+  if(!ClothBoneMingheRadiusConfigure(data,CollisionGc(s.data)))
+    return ClothBoneReject("minghe-contact-envelope-unconfirmed-original-unchanged");
+  if(!ClothBoneSleeveConfigure(data,CollisionGc(s.data)))
+    return ClothBoneReject("sleeve-drape-policy-unconfirmed-original-unchanged");
   if(!ClothBoneElasticConfigure(data,CollisionGc(s.data)))
     return ClothBoneReject("cloth-elastic-native-parameters-unconfirmed-original-unchanged");
   if(!ClothBoneSupportPolicyConfigure(data,CollisionGc(s.data)))
@@ -724,6 +799,7 @@ static bool ClothBoneConfigure() {
   }
   for(const auto &r:s.local.fittedBody){auto c=ClothTarget(r.collider);if(!c||!s.local.fittedBodyCreated)return false;colliders.push_back(c);}
   if(!ClothBoneSideConfigure(colliders)) return ClothBoneReject("body-side-support-list-or-producer-unconfirmed");
+  if(!ClothCalfPrepare(s.calfColliders,colliders,s.profile->component))return ClothBoneReject("calf-contact-preparation-failed-original-retained");
   void *constraint=nullptr,*list=nullptr;
   if(!CollisionList(data,constraint,list) ||
       !SurfaceEnum(data,"connectionMode","BeyondDynamicBone.RenderSetupData.BoneConnectionMode",profile->runtimeBodyOnly?"Line":profile->NativeLoopMode()?"SequentialLoopMesh":"SequentialNonLoopMesh") ||
@@ -777,7 +853,6 @@ static bool ClothBonePrepare() {
     if(s.profile->inputAnchorCount&&(!s.local.requested||!s.local.recipe->sourceApronFit))
       return ClothBoneReject("fixed-apron-requires-matching-visible-skin-original-unchanged");
     if(s.profile->sourceBranchCount&&(!s.local.requested||!s.local.recipe->sourceShortSides||!eiem_cloth_asset::SourceShortSides(*s.profile)))return ClothBoneReject("short-side-source-lease-unconfirmed");
-    s.bones.resize(s.profile->boneCount);
     auto &i=s_cloth.instances[index]; ClothReadback r{};
     const bool healthy=i.startup.phase==eiem_cloth::Phase::Ready && ClothRead(i,r) && r.state.valid && r.state.running &&
         r.state.active && r.state.enabled && !r.state.skip && !r.state.culled && !r.state.paused &&
@@ -787,6 +862,7 @@ static bool ClothBonePrepare() {
       if(admission==eiem_playback::SourceReadiness::Expired)return ClothBoneReject("original-skirt-not-healthy-ready");
       s.prepareWait=true;ClothBoneNote("waiting-original-cloth-ready-before-capture");return true;
     }
+    s.bones.resize(s.profile->boneCount);
     Log("[CLOTH-BONE-PROFILE] component=%s signature=%s prefab=%s roots=%d depth=%d loop=%d vertices=%d faces=%d nativeFixedForks=%d nativeGraphConfirmed=0",
         s.profile->component,s.profile->signature,s.profile->prefabSha,s.profile->rootCount,s.profile->depth,
         s.profile->loop,s.profile->EffectiveCount(),s.profile->FaceCount(),s.profile->runtimeFixedForks);
@@ -841,9 +917,12 @@ static bool ClothBonePrepare() {
           (!s.local.recipe->graphCount || (s.profile->candidateIgnoredCount&&!s.local.recipe->runtimeGenerated)))) return ClothBoneReject("unequal-passive-attachment-contract-unconfirmed-original-unchanged");
       s.shapeBones.assign(s.profile->bones,s.profile->bones+s.profile->boneCount);s.shapeProfile=*s.profile;
       if(s.profile->candidateAttributes) {
-        if(!eiem_cloth_asset::SourceInactiveCoat(*s.profile))return ClothBoneReject("source-candidate-selection-unconfirmed");
+        const bool minghe=eiem_cloth_asset::SourceMingheCoatSelection(*s.profile);
+        if(!minghe&&!eiem_cloth_asset::SourceInactiveCoat(*s.profile))return ClothBoneReject("source-candidate-selection-unconfirmed");
         for(int n=0;n<s.profile->boneCount;++n)s.shapeBones[n].attribute=s.profile->CandidateAttribute(n);
-        Log("[CLOTH-BONE-COAT-INPUT] stage=prepared component=%s frame=%d generation=%llu command=%u promotedInvalid=6 sourceFixed=6 sourceMove=12 sourceInvalid=6 candidateFixed=6 candidateMove=18 originalSelectionUnchanged=1 hierarchyAndSkinWrites=0 nativeAttributesReadback=pending",
+        if(minghe)Log("[CLOTH-BONE-COAT-INPUT] stage=prepared component=%s frame=%d generation=%llu command=%u releasedInternalFixed=10 sourceFixed=16 sourceMove=38 candidateFixed=6 candidateMove=48 sourceSelectionUnchanged=1 hierarchyAndSkinWrites=0 nativeAttributesReadback=pending",
+            s.profile->component,ClothFrame(),s.owner.generation,s.command);
+        else Log("[CLOTH-BONE-COAT-INPUT] stage=prepared component=%s frame=%d generation=%llu command=%u promotedInvalid=6 sourceFixed=6 sourceMove=12 sourceInvalid=6 candidateFixed=6 candidateMove=18 originalSelectionUnchanged=1 hierarchyAndSkinWrites=0 nativeAttributesReadback=pending",
             s.profile->component,ClothFrame(),s.owner.generation,s.command);
       }
       for(int n=0;n<s.profile->candidateIgnoredCount;++n) s.shapeBones[s.profile->candidateIgnored[n]].attribute=0;
@@ -903,8 +982,8 @@ static bool ClothBoneSavePose() {
     if(!t || CollisionParent(t)!=ClothTarget(r.parent) ||
         !SurfaceVisiblePose(t,r.savedPosition,r.savedRotation,r.savedScale)) return false;
     eiem_cloth_surface::OutputMatrix m{};
-    if(!SurfaceOutputMatrix(t,m) || !(n<size_t(s.profile->boneCount)&&s.profile->Passive(int(n))?
-        eiem_cloth_rebuild::OrthogonalPositive(m):eiem_cloth_rebuild::UniformPositive(m))) return false;
+    if(!ClothBoneReferenceWorld(int(n),t,r.savedPosition,r.savedRotation,r.savedScale,m,r.seedCollapsedScale) || !eiem_cloth_rebuild::ReferenceBoneMatrix(m,
+        n<size_t(s.profile->boneCount)&&s.profile->Passive(int(n)))) return false;
     const double reference[]{r.referenceScale.x,r.referenceScale.y,r.referenceScale.z};
     for(int axis=0;axis<3;++axis) {
       const double expected=reference[axis]*factor;
@@ -925,7 +1004,11 @@ static bool ClothBoneRestorePose() {
         SurfaceCall(t,"set_localScale","UnityEngine.Vector3",&r.savedScale) &&
         SurfaceVisiblePose(t,p,q,scale) && SurfaceVisibleSame(p,r.savedPosition) &&
         SurfaceVisibleSame(q,r.savedRotation) && SurfaceVisibleSame(scale,r.savedScale);
-    if(restored) r.touched=false;
+    if(restored) {
+      if(r.seedCollapsedScale)Log("[CLOTH-BONE-COLLAPSED] stage=visible-restored instance=%d originalScale=%g,%g,%g referenceOnly=1",
+          r.bone.id.instance,r.savedScale.x,r.savedScale.y,r.savedScale.z);
+      r.touched=false;r.seedCollapsedScale=false;
+    }
     ok &= restored;
   }
   ClothBoneState().referenceRestored=ok; return ok;
@@ -941,18 +1024,24 @@ static bool ClothBoneWorldReference(void *bone,eiem_cloth_rebuild::ReferencePose
 }
 static bool ClothBoneSeedPose() {
   auto &s=ClothBoneState();
-  for(auto &r:s.bones) {
+  for(size_t n=0;n<s.bones.size();++n) {
+    auto &r=s.bones[n];
     r.touched=true; s.referenceRestored=false;
     auto bone=ClothTarget(r.bone);
+    if(r.seedCollapsedScale && n>=size_t(s.profile->boneCount))return false;
+    auto seedScale=r.seedCollapsedScale?s.profile->bones[n].scale:r.savedScale;
     if(!bone || CollisionParent(bone)!=ClothTarget(r.parent) ||
         !SurfaceCall(bone,"set_localPosition","UnityEngine.Vector3",&r.local) ||
-        !SurfaceCall(bone,"set_localRotation","UnityEngine.Quaternion",&r.rotation)) return false;
+        !SurfaceCall(bone,"set_localRotation","UnityEngine.Quaternion",&r.rotation) ||
+        (r.seedCollapsedScale && !SurfaceCall(bone,"set_localScale","UnityEngine.Vector3",&seedScale))) return false;
   }
-  for(auto &r:s.bones) {
+  for(size_t n=0;n<s.bones.size();++n) {
+    auto &r=s.bones[n];
     auto bone=ClothTarget(r.bone);Vector3 local{},scale{};Quaternion localQ{};
     if(!bone || CollisionParent(bone)!=ClothTarget(r.parent) ||
         !SurfaceVisiblePose(bone,local,localQ,scale) ||
-        !ClothSameLocal(local,localQ,r.local,r.rotation) || !SurfaceVisibleSame(scale,r.savedScale)) return false;
+        !ClothSameLocal(local,localQ,r.local,r.rotation) ||
+        !SurfaceVisibleSame(scale,r.seedCollapsedScale?s.profile->bones[n].scale:r.savedScale)) return false;
     // Initialize caches Unity's float world pose. A second parent-matrix
     // calculation can round differently after the outgoing model is moved or
     // hidden during a team change. Read the seeded old instance directly;
@@ -1196,7 +1285,7 @@ static bool ClothBoneMode(int slot,bool teamReadback) {
   auto box=ClothInputArrayBox(parameters,s.team[slot]);
   return CollisionParameterMode(box,actual) && actual==processMode &&
       (slot!=1 || (ClothBoneSupportPolicyMatches(s,box) && ClothBoneSupportElasticMatches(s,box))) &&
-      ClothBoneAttachmentMatches(s,slot,box)&&ClothBoneContactEnvelopeMatches(s,slot,box)&&ClothBoneSurfaceBendingMatches(s,slot,box)&&ClothBoneLongPanelMaterialMatches(s,slot,box);
+      ClothBoneAttachmentMatches(s,slot,box)&&ClothBoneContactEnvelopeMatches(s,slot,box)&&ClothBoneSurfaceBendingMatches(s,slot,box)&&ClothBoneLongPanelMaterialMatches(s,slot,box)&&ClothBoneSleeveMatches(s,slot,box)&&ClothBoneMingheRadiusMatches(s,slot,box);
 }
 static bool ClothBoneAdopt(int slot) {
   auto &s=ClothBoneState();
@@ -1245,11 +1334,11 @@ static void ClothBoneBoundaryImpl() {
   using namespace eiem_cloth_rebuild;
   auto &s=ClothBoneState(); const auto now=GetTickCount64(); const int frame=ClothFrame();
   if(!s.pending || !s_clothSurfaceAtBoundary || s_clothInputUpdateDepth!=1 || frame<0 || s.frame==frame) return;
-  if(!s.stopRequested&&ClothOwns(s.owner)&&!s.local.cleanup&&!s.supportCleanup&&
+  if(!s.stopRequested&&ClothOwns(s.owner)&&!s.local.cleanup&&!s.supportCleanup&&!s.calfCleanup&&
       (s.tx.phase==Phase::Idle||s.tx.phase==Phase::Prepared)&&!ClothPreparationTurn())return;
   s.frame=frame;
+  if(s.local.cleanup || s.supportCleanup || s.calfCleanup) { ClothBoneDropReferences();return; }
   if(s.profile&&s.profile->runtimeUnowned){ClothBoneOwnedBoundary();return;}
-  if(s.local.cleanup || s.supportCleanup) { ClothBoneDropReferences();return; }
   if(s.stopRequested) s.tx.Cancel(now);
   if(s.bbc.handle && ClothBoneDestroyed()) return;
   if(!s.referenceRestored && !ClothBoneRestorePose()) { ClothBoneNote("temporary-reference-restore-pending"); return; }
@@ -1460,24 +1549,34 @@ static void ClothBoneBoundaryImpl() {
   if(s.tx.phase==Phase::Active && (!(current==s.tx.installed) || !ClothOwns(s.owner))) {
     s.tx.Cancel(now); ClothBoneNote("active-owner-or-exclusive-command-changed-restoring");
   }
+  bool bindingChecked=false;
   if(s.tx.phase==Phase::Active && s.local.requested) {
-    if(!ClothBoneLocalPublish()) { s.tx.Cancel(now);ClothBoneReject("local-output-identity-or-visibility-unconfirmed-restoring"); }
+    if(!ClothBoneLocalPublish(&bindingChecked)) { s.tx.Cancel(now);ClothBoneReject("local-output-identity-or-visibility-unconfirmed-restoring"); }
   }
   if(s.tx.phase==Phase::Active && (!s.teamModeConfirmed || now>=s.nextModeAudit)) {
     s.nextModeAudit=now+100;
-    const bool confirmed=ClothBoneBindingIdentity() && ClothBoneRegistered(CollisionGc(s.process[1]),s.team[1]) && ClothBoneMode(1,true);
+    // Publication just completed a full read-only audit on this boundary.
+    // No Unity writes occur between it and this native Team readback.
+    const bool confirmed=(bindingChecked||ClothBoneBindingIdentity()) && ClothBoneRegistered(CollisionGc(s.process[1]),s.team[1]) && ClothBoneMode(1,true);
     if(confirmed && frame!=s.modeFrame) { s.modeFrame=frame; if(s.teamModeReads<2) ++s.teamModeReads; }
     if(!confirmed) s.teamModeReads=0;
     if(!s.teamModeConfirmed && s.teamModeReads>=2) {
       s.teamModeConfirmed=true;
+      if(ClothBoneSleevePolicy(s))Log("[CLOTH-SLEEVE] stage=Team-confirmed component=%s team=%d bodyCollision=%s fittedContacts=%zu calfContacts=%zu sourceGeometryUnchanged=1 visualVerified=0",
+          s.profile->component,s.team[1],ClothBoneBodyMode(s),s.local.fittedBody.size(),s.calfColliders.size());
       if(eiem_cloth_asset::SourceInactiveCoat(*s.profile))Log("[CLOTH-BONE-COAT-INPUT] stage=Team-confirmed component=%s frame=%d generation=%llu command=%u Process=%p team=%d promotedInvalid=6 fixed=6 move=18 originalSelectionUnchanged=1 hierarchyWrites=0 waistPrivateSkin=%d visualVerified=0",
           s.profile->component,frame,s.owner.generation,s.command,CollisionGc(s.process[1]),s.team[1],s.local.requested&&s.local.recipe->CoatWaistSkinOnly());
-      if(eiem_cloth_asset::SourceForkCoatFront(*s.profile))Log("[CLOTH-BONE-COAT-INPUT] stage=Team-confirmed frame=%d generation=%llu command=%u Process=%p team=%d releasedInternalFixed=4 fixed=5 move=31 hierarchyAndSkinWrites=0 sourceSelectionUnchanged=1 depthCurveSampling=native-recomputed visualVerified=0",
+      if(eiem_cloth_asset::SourceMingheCoatSelection(*s.profile))Log("[CLOTH-BONE-COAT-INPUT] stage=Team-confirmed component=%s frame=%d generation=%llu command=%u Process=%p team=%d releasedInternalFixed=10 fixed=6 move=48 originalSelectionUnchanged=1 hierarchyAndSkinWrites=0 visualVerified=0",
+          s.profile->component,frame,s.owner.generation,s.command,CollisionGc(s.process[1]),s.team[1]);
+      if(s.mingheRadiusConfigured)Log("[CLOTH-MINGHE] stage=Team-confirmed team=%d upperRadius=%g lowerRadius=%g nativeRadiusCurveVerified=1 bodyAndTailCollidersRetained=1 visualVerified=0",
+          s.team[1],s.mingheRadiusExpected[0],s.mingheRadiusExpected[15]);
+      if(eiem_cloth_asset::SourceForkCoatFront(*s.profile))Log("[CLOTH-BONE-COAT-INPUT] stage=Team-confirmed frame=%d generation=%llu command=%u Process=%p team=%d releasedInternalFixed=6 promotedShoulderInputs=2 fixed=5 move=33 hierarchyAndSkinWrites=0 sourceSelectionUnchanged=1 depthCurveSampling=native-recomputed visualVerified=0",
           frame,s.owner.generation,s.command,CollisionGc(s.process[1]),s.team[1]);
       if(eiem_cloth_asset::SourceSeparatedCoat(*s.profile))Log("[CLOTH-BONE-COAT-INPUT] stage=Team-confirmed component=%s frame=%d generation=%llu command=%u Process=%p team=%d releasedInternalFixed=%d retainedOriginalRoots=%d points=%d sourceSelectionUnchanged=1 hierarchyAndSkinWrites=0 depthCurveSampling=native-recomputed visualVerified=0",
           s.profile->component,frame,s.owner.generation,s.command,CollisionGc(s.process[1]),s.team[1],s.profile->releasedFixedCount,s.profile->rootCount,ClothBoneCandidate(s).EffectiveCount());
-      if(ClothBoneForkCoat(s))Log("[CLOTH-BONE-COAT-POLICY] stage=Team-confirmed component=%s frame=%d generation=%llu command=%u Process=%p team=%d bodyCollision=%s triangleBending=0 originalStiffness=%g originalRadiusCurve=1 originalSkin=%d waistSkinTransition=%d longitudinalShapeConstraints=retained visualVerified=0",
+      if(ClothBoneForkCoat(s))Log("[CLOTH-BONE-COAT-POLICY] stage=Team-confirmed component=%s frame=%d generation=%llu command=%u Process=%p team=%d bodyCollision=%s triangleBending=0 originalStiffness=%g candidateRadiusPolicy=%s originalSkin=%d waistSkinTransition=%d longitudinalShapeConstraints=retained visualVerified=0",
           s.profile->component,frame,s.owner.generation,s.command,CollisionGc(s.process[1]),s.team[1],ClothBoneBodyMode(s),s.surfaceOriginalStiffness,
+          s.mingheRadiusConfigured?"PMX-row-thickness":"source-curve",
           !s.local.requested||(s.local.recipe&&s.local.recipe->NativeSkinRetained()),s.local.recipe&&s.local.recipe->CoatWaistSkinOnly());
       if(ClothBoneLongPanelBending(s))Log("[CLOTH-BONE-LONG-PANEL-POLICY] stage=Team-confirmed component=%s frame=%d generation=%llu command=%u Process=%p team=%d bodyCollision=Edge triangleBending=0 originalStiffness=%g points=%d faces=%d contourDistance=%g contourTetherStretch=%g sourceAngleRetained=1 colliderGeometryUnchanged=1 visualVerified=0",
           s.profile->component,frame,s.owner.generation,s.command,CollisionGc(s.process[1]),s.team[1],s.surfaceOriginalStiffness,ClothBoneCandidate(s).EffectiveCount(),ClothBoneCandidate(s).FaceCount(),
@@ -1527,8 +1626,9 @@ static void ClothBoneBoundaryOne() {
   if(frequency.QuadPart) {
     const double ms=1000.0*double(end.QuadPart-begin.QuadPart)/double(frequency.QuadPart);
     auto &s=ClothBoneState(); s.cpuTotal+=ms; s.cpuMax=(std::max)(s.cpuMax,ms); ++s.cpuSamples;
-    if(ms>10 || s.cpuSamples%600==0) Log("[CLOTH-BONE-COST] component=%s samples=%llu meanMs=%g maxMs=%g currentMs=%g scope=adapter-not-native-solver prepareStage=%u localStage=%u",
-        s.profile?s.profile->component:"pending",(unsigned long long)s.cpuSamples,s.cpuTotal/s.cpuSamples,s.cpuMax,ms,s.prepareStage,s.local.createStage);
+    if(ms>10 || s.cpuSamples%600==0) Log("[CLOTH-BONE-COST] component=%s samples=%llu meanMs=%g maxMs=%g currentMs=%g scope=adapter-not-native-solver prepareStage=%u localStage=%u bindingAudits=%llu bindingQueries=%llu bindingReads=%llu bindingReuse=within-audit-only",
+        s.profile?s.profile->component:"pending",(unsigned long long)s.cpuSamples,s.cpuTotal/s.cpuSamples,s.cpuMax,ms,s.prepareStage,s.local.createStage,
+        (unsigned long long)s.bindingAudits,(unsigned long long)s.bindingQueries,(unsigned long long)s.bindingReads);
   }
 }
 static std::string ClothBoneJsonOne(const ClothBoneRuntime &s) {
@@ -1577,8 +1677,8 @@ static eiem_cloth_rebuild::BatchNodes ClothBoneBatchNodes() {
   for(int n=0;n<s_clothBoneCount;++n) {
     const auto &s=s_clothBoneSlots[n];
     nodes[n]={s.dependencies,s.pending,s.lease,s.tx.phase==eiem_cloth_rebuild::Phase::Active,
-        s.teamModeConfirmed,s.stopRequested||s.tx.cancelled||s.local.cleanup||s.supportCleanup,s.failed};
-    nodes[n].resourcesOnly=(s.local.cleanup||s.supportCleanup) && (!s.tx.lease||s.supportOwnerDrained) &&
+        s.teamModeConfirmed,s.stopRequested||s.tx.cancelled||s.local.cleanup||s.supportCleanup||s.calfCleanup,s.failed};
+    nodes[n].resourcesOnly=(s.local.cleanup||s.supportCleanup||s.calfCleanup) && (!s.tx.lease||s.supportOwnerDrained) &&
         s.referenceRestored && !s.local.publishAttempted &&
         (!s.lease || s.tx.phase==eiem_cloth_rebuild::Phase::Complete || s.supportOwnerDrained);
   }
@@ -1608,7 +1708,19 @@ static void ClothBoneRelease(const char *reason) {
 }
 static void ClothBoneService(bool pose,int frame) {
   if(!ClothOnMainThread()) return;
-  if(ClothEnhancementSetting().load(std::memory_order_acquire) && !ClothBonePending() && !s_clothBoneDispatching &&
+  if(s_clothCompatibilityIssue.load(std::memory_order_acquire)) {
+    // A UI command or an earlier discovery pass may already be queued when
+    // the native adapter is rejected. Consume it without starting a rebuild.
+    // Release only unleased preparation here; live leases still restore at
+    // their native boundary and continue holding playback until that finishes.
+    s_clothBoneSeen=s_clothBoneRequest.load(std::memory_order_acquire);
+    bool cancel=s_clothAutoDeferred || s_clothAutoWaiting;
+    for(const auto &s:s_clothBoneSlots)
+      cancel|=(s.pending||s.lease)&&!s.stopRequested;
+    if(cancel)ClothBoneRelease("native-adapter-incompatible-original-retained");
+    return;
+  }
+  if(ClothEnhancementEnabled() && !ClothBonePending() && !s_clothBoneDispatching &&
       s_clothBoneRequest.load(std::memory_order_acquire)==s_clothBoneSeen &&
       s_cloth.discovery.complete && ClothOwns(s_cloth.owner) &&
       (s_clothAutoTriedSession!=s_cloth.owner.session || s_clothAutoTriedGeneration!=s_cloth.owner.generation)) {
@@ -1638,6 +1750,7 @@ static void ClothBoneService(bool pose,int frame) {
     } else {
       ClothAutoCancel();s_clothAutoLease.reset();s_clothAutoSkipped=false;
       s_clothBoneSlots={};s_clothBoneCount=1;s_clothBoneResolved=false;s_clothBoneNoMatch=false;s_clothBoneMutating=-1;
+      s_ClothActorBones.Get().incompatibleComponents.clear();
       auto &s=s_clothBone;s.command=request;s.owner=s_cloth.owner;s.pending=true;s.deadline=GetTickCount64()+8000;s.local.requested=false;
       s.autoSelect=true;
       s.requestedAt=s_clothBoneRequestedAt.load(std::memory_order_acquire);
@@ -1660,6 +1773,65 @@ static void ClothBoneService(bool pose,int frame) {
     ClothAutoCancel();Log("[CLOTH-AUTO] stage=deferred-cancelled reason=owner-ended-or-worker-deadline authoredPreserved=1");
   }
   (void)pose;(void)frame;
+}
+// Availability only selects recipes. Every installer still validates the live
+// method identity, complete code and container ABI before any candidate writes.
+static constexpr unsigned ClothNativeAdapterMask163() {
+  return 4u | (poser_cloth_contact_native::ContactAdapter163Reviewed?1u:0u) |
+      (poser_cloth_optional::LayerAdapter163Reviewed?2u:0u) |
+      (poser_cloth_optional::DisplayAdapter163Reviewed?8u:0u) |
+      (poser_cloth_optional::FinishAdapter163Reviewed?16u:0u);
+}
+static unsigned ClothNativeAdapterMask() {
+  if(!s_clothInputBoundary1125)return ClothNativeAdapterMask163();
+  return 4u | (poser_cloth_contact_native::ContactAdapter1125Reviewed?1u:0u) |
+      (poser_cloth_optional::LayerAdapter1125Reviewed?2u:0u) |
+      (poser_cloth_optional::DisplayAdapter1125Reviewed?8u:0u) |
+      (poser_cloth_optional::FinishAdapter1125Reviewed?16u:0u);
+}
+static bool ClothBoneOptionalAdapterSupported(const ClothBoneProfile &profile,
+    unsigned adapters=ClothNativeAdapterMask()) {
+  if(!s_clothInputBoundary163&&!s_clothInputBoundary1125)return true;
+  const auto *r=ClothBoneLocalRecipeFor(profile);
+  if(!r)return true;
+  unsigned required=0;
+  if(r->contactProducer||r->nativeLayer)required|=1u|2u;
+  if(r->nativeLayer)required|=8u|16u;
+  if((adapters&required)!=required)return false;
+  if(!r->responseConsumer&&!r->responseCount)return true;
+  // These followers use the certified main-thread completed-job boundary,
+  // not a separate native worker. Keep their exact supported recipe shapes.
+  if(!r->responses)return false;
+  if(r->SharedSupplier()&&eiem_cloth_asset::JsspsiSleeveSource(profile))
+    return !r->contactProducer&&!r->nativeLayer&&!r->responseConsumer&&r->responseCount==7;
+  return r->responseConsumer&&r->responseRoot&&r->responseCount==3&&
+      r->resampledPanel&&eiem_cloth_asset::SourceSeraphPanel(profile);
+}
+static void ClothBoneOptionalPreserved(const ClothBoneProfile &profile) {
+  if(s_ClothActorBones.Get().incompatibleComponents.insert(profile.component).second)
+    Log("[CLOTH-COMPAT] component=%s decision=optional-job-adapter-unavailable-original-retained motionBlocked=0",profile.component);
+}
+template<class Match> static size_t ClothBoneFilterOptionalProfiles(std::vector<Match> &found,
+    unsigned adapters=ClothNativeAdapterMask()) {
+  if(!s_clothInputBoundary163&&!s_clothInputBoundary1125)return 0;
+  std::set<const ClothBoneProfile*> rejected;
+  for(const auto &m:found)if(!ClothBoneOptionalAdapterSupported(*m.profile,adapters))rejected.insert(m.profile);
+  // Dependencies and shared renderers are atomic: no partially rebound group.
+  for(size_t pass=0;pass<found.size();++pass)for(const auto &m:found) {
+    if(rejected.count(m.profile))continue;
+    const auto *r=ClothBoneLocalRecipeFor(*m.profile);bool dependent=false;
+    for(const auto *p:rejected) {
+      if(strcmp(p->prefabSha,m.profile->prefabSha))continue;
+      for(int d=0;d<m.profile->dependencyCount;++d)dependent|=!strcmp(m.profile->dependencies[d],p->component);
+      const auto *q=ClothBoneLocalRecipeFor(*p);
+      dependent|=r&&q&&r->SharedSkin()&&q->SharedSkin()&&!strcmp(r->sharedSkinGroup,q->sharedSkinGroup);
+      dependent|=m.profile->ribbonSource&&q&&q->responseConsumer&&!strcmp(q->responseConsumer,m.profile->component);
+    }
+    if(dependent)rejected.insert(m.profile);
+  }
+  for(const auto *p:rejected)ClothBoneOptionalPreserved(*p);
+  found.erase(std::remove_if(found.begin(),found.end(),[&](const Match &m){return rejected.count(m.profile)!=0;}),found.end());
+  return rejected.size();
 }
 static bool ClothBoneResolveBatch() {
   if(!s_clothBone.pending || s_clothBone.stopRequested || !ClothOwns(s_clothBone.owner) || !s_cloth.discovery.complete) return false;
@@ -1712,7 +1884,7 @@ static bool ClothBoneResolveBatch() {
         if(found.empty())return false;
         s_clothAutoDeferred=true;
         Log("[CLOTH-AUTO] stage=authored-first matched=%zu genericWorkerDeferred=1 authoredWaitsForWorker=0",found.size());
-      }
+      } else s_clothAutoDeferred=false;
     }
     catch(const std::exception &e){ClothAutoCancel();s_clothAutoLease.reset();s_clothAutoSkipped=true;Log("[CLOTH-AUTO] stage=bridge-failed reason=%s authoredPreserved=1",e.what());}
     if(s_clothAutoLease)for(const auto &profile:s_clothAutoLease->profiles) {
@@ -1724,8 +1896,14 @@ static bool ClothBoneResolveBatch() {
     if(!s_clothAutoDeferred)for(const auto &m:fallback)if(!reserved.count(m.index)){reserved.insert(m.index);found.push_back(m);}
     deadline=GetTickCount64()+30000;
   }
+  const size_t incompatible=ClothBoneFilterOptionalProfiles(found);
   if(found.empty()) {
-    s_clothBoneNoMatch=s_clothAutoNoRenderableSources || (s_clothAutoJob &&
+    // Capture, loading, or validation can finish without a usable candidate.
+    // Nothing has been mutated yet. Let this actor play with original cloth.
+    const bool installedMiss=ClothInstalledOnly() && autoSelect && !s_clothAutoDeferred &&
+        !s_clothAutoWaiting && !s_clothBone.stopRequested && !ClothBoneLeased() &&
+        command==s_clothBoneRequest.load(std::memory_order_acquire) && ClothOwns(owner);
+    s_clothBoneNoMatch=installedMiss || (incompatible&&!s_clothAutoDeferred&&!s_clothAutoWaiting) || s_clothAutoNoRenderableSources || (s_clothAutoJob &&
         s_clothAutoJob->done.load(std::memory_order_acquire) &&
         s_clothAutoJob->error.empty() && s_clothAutoLease && !s_clothAutoDeferred);
     Log("[CLOTH-CATALOG] action=no-match session=%llu generation=%llu prepared=%zu ownerBBCs=%d original-components-unchanged=1",
@@ -1801,6 +1979,7 @@ static bool ClothBoneResolveBatch() {
     Log("[CLOTH-BONE-PAIR] consumer=%s partner=%s buildOrder=partner-then-consumer restoreOrder=consumer-then-partner originalFixedSkinRetained=1 partnerExpectedPoints=%d partnerExpectedFaces=%d support=%s",
         consumer.profile->component,partner.profile->component,partner.local.requested?partner.local.recipe->addedCount+partner.profile->EffectiveCount():int(std::size(ClothPartnerSurfaceBones)),partner.local.requested?partner.local.recipe->graphs[0].faceCount:ClothPartnerSurfaceGraphs[0].faceCount,ClothBoneGeneratedPair(partner,consumer)?"source-native-short-long-layers":ClothBoneRibbonPair(partner,consumer)?"source-fitted-ribbon-width":"authored-surface");
   }
+  for(int n=0;n<s_clothBoneCount;++n){const auto &s=s_clothBoneSlots[n];if(s.local.requested&&s.local.recipe&&s.local.recipe->SharedSkin()&&!ClothBoneSharedGroupValid(s))return false;}
   if(!eiem_cloth_rebuild::BatchGraphValid(ClothBoneBatchNodes(),s_clothBoneCount)) return false;
   s_clothBoneResolved=true;
   for(int n=0;n<s_clothBoneCount;++n) {
@@ -1815,7 +1994,7 @@ static bool ClothBoneResolveBatch() {
 static void ClothBoneAutoAppendBoundary() {
   if(!s_clothAutoDeferred)return;
   const auto owner=s_clothBone.owner;const auto command=s_clothBone.command;
-  if(!ClothOwns(owner) || !ClothEnhancementSetting().load(std::memory_order_acquire) ||
+  if(!ClothOwns(owner) || !ClothEnhancementEnabled() ||
       s_clothBoneRequest.load(std::memory_order_acquire)!=command) {ClothAutoCancel();return;}
   if(!s_clothAutoJob || !s_clothAutoJob->done.load(std::memory_order_acquire))return;
   try {
@@ -1830,8 +2009,9 @@ static void ClothBoneAutoAppendBoundary() {
     candidates.insert(candidates.end(),s_clothAutoFallbacks.begin(),s_clothAutoFallbacks.end());
     for(const auto *candidate:candidates) {
       if(!ClothOwns(owner) || s_clothBoneRequest.load(std::memory_order_acquire)!=command ||
-          !ClothEnhancementSetting().load(std::memory_order_acquire))return;
+          !ClothEnhancementEnabled())return;
       const auto &profile=*candidate;
+      if(!ClothBoneOptionalAdapterSupported(profile)){ClothBoneOptionalPreserved(profile);continue;}
       if(profile.runtimeUnowned){
         bool duplicate=false;for(int k=0;k<s_clothBoneCount;++k)duplicate|=s_clothBoneSlots[k].profile==candidate;
         if(duplicate||s_clothBoneCount>=int(s_clothBoneSlots.size()))continue;
@@ -1842,7 +2022,7 @@ static void ClothBoneAutoAppendBoundary() {
       if(profile.generatedLocal&&profile.generatedLocal->nativeLayer) {
         Log("[CLOTH-AUTO] component=%s decision=layer-pair-requires-joint-batch original-retained=1",profile.component);continue;
       }
-      if(profile.dependencyCount || profile.ribbonSource || (ClothBoneLocalRecipeFor(profile)&&!profile.generatedLocal))continue;
+      if(profile.dependencyCount || profile.ribbonSource || (profile.generatedLocal&&profile.generatedLocal->SharedSkin()) || (ClothBoneLocalRecipeFor(profile)&&!profile.generatedLocal))continue;
       int match=-1;bool duplicate=false;
       for(int k=0;k<s_cloth.count;++k)if(ClothBoneRootNames(s_cloth.instances[k],profile)) {
         if(match>=0){duplicate=true;break;}match=k;
@@ -1861,6 +2041,12 @@ static void ClothBoneAutoAppendBoundary() {
     ClothAutoCancel();Log("[CLOTH-AUTO] stage=deferred-failed reason=%s authoredPreserved=1",e.what());
   }
 }
+static bool ClothBoneAbortFailedBatch() {
+  bool failed=false,release=s_clothAutoDeferred;
+  for(int n=0;n<s_clothBoneCount;++n){const auto &s=s_clothBoneSlots[n];failed|=s.failed;release|=(s.pending||s.lease)&&!s.stopRequested;}
+  if(failed&&release)ClothBoneRelease("batch-member-failed-restoring-original");
+  return failed;
+}
 static void ClothBoneBatchBoundaryImpl() {
   using namespace eiem_cloth_rebuild;
   if(!s_clothBoneResolved) {
@@ -1868,11 +2054,13 @@ static void ClothBoneBatchBoundaryImpl() {
     if(!ClothBoneResolveBatch()) {
       if(s_clothAutoWaiting && s_clothBone.pending && !s_clothBone.stopRequested && ClothOwns(s_clothBone.owner))return;
       for(int n=0;n<s_clothBoneCount;++n) ClothBoneInSlot(n,[] {
-        ClothBoneReject("batch-asset-missing-ambiguous-or-dependency-unconfirmed-original-unchanged");ClothBoneDropReferences();
+        if(s_clothBoneNoMatch)ClothBoneNote("no-supported-garment-original-retained");
+        else ClothBoneReject("batch-asset-missing-ambiguous-or-dependency-unconfirmed-original-unchanged");
+        ClothBoneDropReferences();
       });return;
     }
   }
-  ClothBoneAutoAppendBoundary();
+  if(!ClothBoneAbortFailedBatch())ClothBoneAutoAppendBoundary();
   auto nodes=ClothBoneBatchNodes();
   for(int n=0;n<s_clothBoneCount;++n) {
     auto &s=s_clothBoneSlots[n];if(!s.pending) continue;
@@ -1885,7 +2073,7 @@ static void ClothBoneBatchBoundaryImpl() {
   nodes=ClothBoneBatchNodes();const int selected=BatchSelectMutation(nodes,s_clothBoneCount,s_clothBoneMutating);
   if(selected>=0) {
     s_clothBoneMutating=selected;
-    if(s_clothBoneSlots[selected].local.cleanup || s_clothBoneSlots[selected].supportCleanup)
+    if(s_clothBoneSlots[selected].local.cleanup || s_clothBoneSlots[selected].supportCleanup || s_clothBoneSlots[selected].calfCleanup)
       ClothBoneInSlot(selected,ClothBoneBoundaryOne);
     else if(!s_clothBoneSlots[selected].lease && nodes[selected].cancelling)
       ClothBoneInSlot(selected,[] { ClothBoneReleaseOne("dependency-ended-before-build-original-unchanged"); });
@@ -1893,11 +2081,15 @@ static void ClothBoneBatchBoundaryImpl() {
     const auto &s=s_clothBoneSlots[selected];
     if(!s.pending || !s.lease || s.tx.phase==Phase::Active || ClothBoneBatchNodes()[selected].resourcesOnly) s_clothBoneMutating=-1;
   }
+  // Preparation may reject before leasing or publishing anything. That still
+  // fails this playback batch: do not start another member on the next frame.
+  ClothBoneAbortFailedBatch();
   ClothBonePollResourceCleanup(selected);
   nodes=ClothBoneBatchNodes();
   for(int n=0;n<s_clothBoneCount;++n) if(n!=selected && nodes[n].pending && nodes[n].active && !nodes[n].cancelling) {
     if(BatchDependenciesLost(nodes,n,s_clothBoneCount)) { s_clothBoneSlots[n].stopRequested=true;continue; }
     ClothBoneInSlot(n,ClothBoneBoundaryOne);
+    if(ClothBoneAbortFailedBatch())break;
   }
 }
 static void ClothBoneBoundary() {

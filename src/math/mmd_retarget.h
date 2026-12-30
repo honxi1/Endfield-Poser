@@ -149,7 +149,7 @@ struct RetargetProfile {
   bool valid() const {
     for (int role : {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 13, 14, 15, 16, 17, 18}) {
       int i = roles[role];
-      if (i < 0 || !bones[i].calibrated)
+      if (i < 0 || size_t(i) >= bones.size() || !bones[i].calibrated)
         return false;
     }
     Vec3 across = bones[roles[13]].restPos - bones[roles[14]].restPos;
@@ -297,11 +297,161 @@ struct SampledPose {
   std::vector<Vec3> worldPos;
   std::vector<Matrix> worldMatrix;
   std::vector<bool> write;
+  std::array<bool,2> eyeDriven{}; // Authored local gaze, not inherited head motion or mirror cleanup.
+  bool writeBone(size_t i,int role,const std::array<bool,2> &previousEyes) const {
+    if(role==21||role==22)return eyeDriven[role-21]||previousEyes[role-21];
+    return write[i];
+  }
   Vec3 rootOffset;
   std::array<bool, 2> legIkActive{false, false};
   // 0: no adjustment, 1: applied, 2: unreachable endpoint clamped, -1: unmapped.
   std::array<int, 4> sizingStatus{};
 };
+inline bool TargetHierarchyTopological(const RetargetProfile &p) {
+  for (size_t i = 0; i < p.bones.size(); ++i) {
+    int par = p.bones[i].parent;
+    if (par < -1 || par >= int(i))
+      return false;
+  }
+  return true;
+}
+inline void BuildTargetBoneOrder(const RetargetProfile &p,
+                                 std::vector<size_t> &order,
+                                 std::vector<int> &safeParent) {
+  const size_t n = p.bones.size();
+  order.clear();
+  order.reserve(n);
+  safeParent.assign(n, -1);
+  std::vector<uint8_t> state(n, 0);
+  std::vector<size_t> chain;
+  for (size_t start = 0; start < n; ++start) {
+    if (state[start] == 2)
+      continue;
+    chain.clear();
+    size_t cur = start;
+    while (state[cur] == 0) {
+      state[cur] = 1;
+      chain.push_back(cur);
+      int par = p.bones[cur].parent;
+      if (par < 0 || size_t(par) >= n || state[size_t(par)] != 0)
+        break;
+      cur = size_t(par);
+    }
+    for (size_t k = chain.size(); k-- > 0;) {
+      size_t idx = chain[k];
+      int par = p.bones[idx].parent;
+      if (par >= 0 && size_t(par) < n && state[size_t(par)] == 2)
+        safeParent[idx] = par;
+      state[idx] = 2;
+      order.push_back(idx);
+    }
+  }
+}
+inline void RebuildPoseWorldImpl(const RetargetProfile &p, SampledPose &out,
+                                 int root, bool topological,
+                                 const std::vector<size_t> *cachedOrder = nullptr,
+                                 const std::vector<int> *cachedParent = nullptr,
+                                 std::vector<uint8_t> *scratchDirty = nullptr) {
+  const size_t n = p.bones.size();
+  if (!n || out.localRot.size() < n || out.worldRot.size() < n ||
+      out.worldPos.size() < n || out.worldMatrix.size() < n)
+    return;
+  if (topological) {
+    if (root < 0 || size_t(root) >= n) {
+      for (size_t i = 0; i < n; ++i) {
+        const auto &b = p.bones[i];
+        auto local = TRS(b.localPos, out.localRot[i], b.localScale);
+        if (b.parent < 0) {
+          out.worldRot[i] = out.localRot[i];
+          out.worldMatrix[i] = local;
+        } else {
+          out.worldRot[i] = NormQ(out.worldRot[b.parent] * out.localRot[i]);
+          out.worldMatrix[i] = out.worldMatrix[b.parent] * local;
+        }
+        out.worldPos[i] = out.worldMatrix[i].position();
+      }
+      return;
+    }
+    uint8_t stackDirty[512];
+    uint8_t *dirty = stackDirty;
+    std::vector<uint8_t> localHeap;
+    if (n <= sizeof(stackDirty)) {
+      std::fill_n(stackDirty, n, uint8_t(0));
+    } else if (scratchDirty) {
+      scratchDirty->assign(n, 0);
+      dirty = scratchDirty->data();
+    } else {
+      localHeap.assign(n, 0);
+      dirty = localHeap.data();
+    }
+    dirty[root] = 1;
+    for (size_t i = size_t(root); i < n; ++i) {
+      const auto &b = p.bones[i];
+      if (i != size_t(root)) {
+        if (b.parent < 0 || !dirty[b.parent])
+          continue;
+        dirty[i] = 1;
+      }
+      auto local = TRS(b.localPos, out.localRot[i], b.localScale);
+      if (b.parent < 0) {
+        out.worldRot[i] = out.localRot[i];
+        out.worldMatrix[i] = local;
+      } else {
+        out.worldRot[i] = NormQ(out.worldRot[b.parent] * out.localRot[i]);
+        out.worldMatrix[i] = out.worldMatrix[b.parent] * local;
+      }
+      out.worldPos[i] = out.worldMatrix[i].position();
+    }
+    return;
+  }
+  std::vector<size_t> localOrder;
+  std::vector<int> localParent;
+  const std::vector<size_t> *ord = cachedOrder;
+  const std::vector<int> *parMap = cachedParent;
+  if (!ord || ord->size() != n || !parMap || parMap->size() != n) {
+    BuildTargetBoneOrder(p, localOrder, localParent);
+    ord = &localOrder;
+    parMap = &localParent;
+  }
+  const bool full = root < 0 || size_t(root) >= n;
+  std::vector<uint8_t> localDirty;
+  uint8_t *dirty = nullptr;
+  if (!full) {
+    if (scratchDirty) {
+      scratchDirty->assign(n, 0);
+      dirty = scratchDirty->data();
+    } else {
+      localDirty.assign(n, 0);
+      dirty = localDirty.data();
+    }
+    dirty[size_t(root)] = 1;
+  }
+  for (size_t idx : *ord) {
+    int par = (*parMap)[idx];
+    if (!full && idx != size_t(root)) {
+      if (par < 0 || !dirty[size_t(par)])
+        continue;
+      dirty[idx] = 1;
+    }
+    const auto &b = p.bones[idx];
+    auto local = TRS(b.localPos, out.localRot[idx], b.localScale);
+    if (par < 0) {
+      out.worldRot[idx] = out.localRot[idx];
+      out.worldMatrix[idx] = local;
+    } else {
+      out.worldRot[idx] = NormQ(out.worldRot[par] * out.localRot[idx]);
+      out.worldMatrix[idx] = out.worldMatrix[par] * local;
+    }
+    out.worldPos[idx] = out.worldMatrix[idx].position();
+  }
+}
+inline void RebuildPoseWorldFrom(const RetargetProfile &p, SampledPose &out,
+                                 int root) {
+  RebuildPoseWorldImpl(p, out, root, TargetHierarchyTopological(p));
+}
+inline void RebuildPoseWorld(const RetargetProfile &p, SampledPose &out) {
+  RebuildPoseWorldFrom(p, out, -1);
+}
 class Retargeter {
   const RigDefinition *source_ = nullptr;
   const MotionClip *clip_ = nullptr;
@@ -309,50 +459,65 @@ class Retargeter {
   RigEvaluator eval_;
   std::array<int, 55> sourceRole_;
   std::array<Quat, 55> alignedRest_;
-  std::array<bool, 55> affected_;
+  std::array<bool, 55> mirrorAffected_{}, affected_;
+  std::array<std::array<bool,2>,2> eyeFk_{};
   std::vector<Quat> neutralLocal_;
   std::vector<ArmTwistBinding> armTwists_;
   std::array<bool,30> nativeFingers_{};
   std::array<Quat,30> fingerBasis_; // Source motion axes -> calibrated parent bind space.
+  std::array<int, 2> legIkController_{-1, -1};
+  std::vector<uint8_t> dirty_;
+  std::vector<size_t> targetOrder_;
+  std::vector<int> safeParent_;
+  bool topological_ = true;
   Quat basis_;
-  void world() {
-    for (size_t i = 0; i < target_->bones.size(); i++) {
-      auto &b = target_->bones[i];
-      if (b.parent < 0) {
-        output.worldRot[i] = output.localRot[i];
-        output.worldMatrix[i] =
-            TRS(b.localPos, output.localRot[i], b.localScale);
-      } else {
-        output.worldRot[i] =
-            NormQ(output.worldRot[b.parent] * output.localRot[i]);
-        output.worldMatrix[i] =
-            output.worldMatrix[b.parent] *
-            TRS(b.localPos, output.localRot[i], b.localScale);
-      }
-      output.worldPos[i] = output.worldMatrix[i].position();
+  void prepareTargetHierarchy() {
+    topological_ = TargetHierarchyTopological(*target_);
+    if (!topological_) {
+      BuildTargetBoneOrder(*target_, targetOrder_, safeParent_);
+    } else {
+      targetOrder_.clear();
+      safeParent_.clear();
     }
   }
+  int parentOf(size_t i) const {
+    return topological_ ? target_->bones[i].parent : safeParent_[i];
+  }
+  void world() {
+    RebuildPoseWorldImpl(*target_, output, -1, topological_, &targetOrder_,
+                         &safeParent_, &dirty_);
+  }
+  void worldFrom(int root) {
+    RebuildPoseWorldImpl(*target_, output, root, topological_, &targetOrder_,
+                         &safeParent_, &dirty_);
+  }
   void setWorld(int i, Quat q) {
-    int p = target_->bones[i].parent;
+    if (i < 0 || size_t(i) >= target_->bones.size())
+      return;
+    int p = parentOf(size_t(i));
     output.localRot[i] =
         NormQ((p >= 0 ? Conj(output.worldRot[p]) : Quat{}) * q);
     output.write[i] = true;
-    world();
+    worldFrom(i);
   }
   void applyMotionCalibration(const MotionCalibration &calibration) {
     output.sizingStatus.fill(0);
     if (!calibration.enabled) return;
+    const size_t nBones = target_->bones.size();
     for (int limb = 0; limb < 4; ++limb) {
       const auto &s = calibration.limbs[limb];
       if (s.identity()) continue;
       int ar = (limb < 2 ? 13 : 1) + (limb & 1), br = ar + 2, cr = ar + 4;
       int a = target_->roles[ar], b = target_->roles[br], c = target_->roles[cr];
       auto descendant = [&](int child, int parent) {
-        for (int i = child; i >= 0; i = target_->bones[i].parent)
+        size_t steps = 0;
+        for (int i = child; i >= 0 && size_t(i) < nBones && steps <= nBones;
+             i = parentOf(size_t(i)), ++steps)
           if (i == parent) return true;
         return false;
       };
-      if (a < 0 || b < 0 || c < 0 || !output.write[a] || !output.write[b] ||
+      if (a < 0 || size_t(a) >= nBones || b < 0 || size_t(b) >= nBones ||
+          c < 0 || size_t(c) >= nBones || !output.write[a] || !output.write[b] ||
           !output.write[c] || !target_->bones[a].calibrated ||
           !target_->bones[b].calibrated || !target_->bones[c].calibrated ||
           !descendant(b, a) || !descendant(c, b)) {
@@ -360,7 +525,9 @@ class Retargeter {
         continue;
       }
       bool uniform = true;
-      for (int i = c; i >= 0; i = target_->bones[i].parent) {
+      size_t scaleSteps = 0;
+      for (int i = c; i >= 0 && size_t(i) < nBones && scaleSteps <= nBones;
+           i = parentOf(size_t(i)), ++scaleSteps) {
         Vec3 scale = target_->bones[i].localScale;
         if (!std::isfinite(scale.x + scale.y + scale.z) || scale.x <= 0 ||
             std::fabs(scale.x - scale.y) > scale.x * .001f ||
@@ -373,7 +540,7 @@ class Retargeter {
       // An anatomical frame follows the torso/pelvis, independent of arbitrary
       // Biped local axes or the character's world heading.
       int root = target_->roles[0];
-      int anchor = target_->bones[a].parent;
+      int anchor = parentOf(size_t(a));
       Quat body = basis_;
       if (anchor >= 0)
         body = NormQ(output.worldRot[anchor] * Conj(target_->bones[anchor].restRot) * basis_);
@@ -428,10 +595,26 @@ class Retargeter {
   }
 
 public:
+  // Already-retargeted Blender bones still use the player's sizing and joint
+  // correction stage. Never retarget them a second time through an MMD rig.
+  void sampleNative(const RetargetProfile &profile, const std::vector<Quat> &rotations,
+                    const std::vector<bool> &writes, Vec3 root, Quat bodyBasis,
+                    const MotionAmplitude &amplitude, const MotionCalibration &calibration) {
+    target_=&profile;basis_=bodyBasis;armTwists_.clear();
+    prepareTargetHierarchy();
+    neutralLocal_.clear();for(const auto &b:profile.bones)neutralLocal_.push_back(b.localRot);
+    output.localRot=rotations;output.write=writes;
+    for(int e=0;e<2;++e)output.eyeDriven[e]=profile.roles[21+e]>=0&&writes[profile.roles[21+e]];
+    output.worldRot.resize(profile.bones.size());output.worldPos.resize(profile.bones.size());
+    output.worldMatrix.resize(profile.bones.size());output.legIkActive={false,false};
+    output.rootOffset=CalibratedTravel(root,calibration);
+    world();applyMotionCalibration(calibration);applyAmplitude(amplitude,calibration);
+  }
   SampledPose output;
   float suggestedScale = .08f;
   Quat sourceBasis() const { return basis_; }
   const RigPose &sourcePose() const { return eval_.pose; }
+  bool drivesEye(int side,bool mirror) const { return (mirror?mirrorAffected_:affected_)[21+side]; }
   const std::vector<std::string> &unmapped() const { return eval_.unmapped; }
   size_t armTwistChannels() const { return armTwists_.size(); }
   size_t nativeFingerCount() const { return std::count(nativeFingers_.begin(),nativeFingers_.end(),true); }
@@ -447,28 +630,14 @@ public:
     source_ = &source;
     clip_ = &clip;
     target_ = &target;
+    prepareTargetHierarchy();
     sourceRole_.fill(-1);
-    affected_.fill(false);
+    affected_.fill(false);mirrorAffected_.fill(false);
+    eyeFk_={};
     bool bodyMotion = false;
     for (const auto &track : clip.bones)
       bodyMotion = bodyMotion || !EyeBone(track.first);
-    for (int r = 0; r < 55; r++)
-      sourceRole_[r] = source.find(RoleNames()[r]);
-    if (sourceRole_[0] < 0)
-      sourceRole_[0] = source.find(u8"センター");
-    if (sourceRole_[8] < 0)
-      sourceRole_[8] = sourceRole_[7];
-    if (sourceRole_[54] < 0)
-      sourceRole_[54] = sourceRole_[8];
-    for (int side = 0; side < 2; side++) {
-      int role = side ? 39 : 24;
-      std::string s = side ? u8"右" : u8"左";
-      if (sourceRole_[role] < 0) {
-        sourceRole_[role] = source.find(s + u8"親指1");
-        sourceRole_[role + 1] = source.find(s + u8"親指2");
-        sourceRole_[role + 2] = -1;
-      }
-    }
+    sourceRole_ = DefaultSourceRoles(source);
     auto geometryRoles = sourceRole_;
     for (const auto &kv : roleBindings) {
       if (kv.first < 0 || kv.first >= 55)
@@ -480,26 +649,42 @@ public:
       if (i >= 0) geometryRoles[kv.first] = i;
     }
     eval_.bind(source, clip, trackBindings, std::vector<int>(sourceRole_.begin(), sourceRole_.end()));
+    legIkController_ = {source.find(u8"左足IK"), source.find(u8"右足IK")};
     armTwists_=BindArmTwists(source,sourceRole_,target);
     auto sp = [&](int r) {
       int i = geometryRoles[r];
-      return i >= 0 ? source.bones[i].rest : Vec3{};
+      return (i >= 0 && size_t(i) < source.bones.size()) ? source.bones[i].rest : Vec3{};
     };
     auto tp = [&](int r) {
       int i = target.roles[r];
-      return i >= 0 ? target.bones[i].restPos : Vec3{};
+      return (i >= 0 && size_t(i) < target.bones.size()) ? target.bones[i].restPos : Vec3{};
     };
     const Quat sourceBody=BodyBasis(sp(13), sp(14), sp(0), sp(10));
     basis_ = NormQ(BodyBasis(tp(13), tp(14), tp(0), tp(10)) * Conj(sourceBody));
     nativeFingers_.fill(false);
     auto descendant = [](const auto &bones, int child, int ancestor) {
       if(child==ancestor)return false;
-      while (child >= 0 && child != ancestor) child = bones[child].parent;
+      size_t steps = 0;
+      while (child >= 0 && size_t(child) < bones.size() && child != ancestor && steps <= bones.size()) {
+        child = bones[child].parent;
+        ++steps;
+      }
+      return child == ancestor;
+    };
+    auto targetDescendant = [&](int child, int ancestor) {
+      if (child == ancestor) return false;
+      size_t steps = 0;
+      while (child >= 0 && size_t(child) < target.bones.size() &&
+             child != ancestor && steps <= target.bones.size()) {
+        child = parentOf(size_t(child));
+        ++steps;
+      }
       return child == ancestor;
     };
     for(int side=0;side<2;++side) {
       const int hand=17+side;
-      if(sourceRole_[hand]<0||target.roles[hand]<0||!target.bones[target.roles[hand]].calibrated)continue;
+      if(sourceRole_[hand]<0||target.roles[hand]<0||size_t(target.roles[hand])>=target.bones.size()||
+         !target.bones[target.roles[hand]].calibrated)continue;
       // Thumb rotations are authored relative to the source hand's rest
       // orientation. Body axes alone can turn a closing Finger0 key into
       // abduction when the source and target palms differ (e.g. A vs T pose).
@@ -510,9 +695,9 @@ public:
       bool palm=true;
       for(int role:{index,index+3,index+9}) {
         const int si=geometryRoles[role],ti=target.roles[role];
-        palm=palm&&si>=0&&ti>=0&&target.bones[ti].calibrated&&
+        palm=palm&&si>=0&&ti>=0&&size_t(ti)<target.bones.size()&&target.bones[ti].calibrated&&
             descendant(source.bones,si,sourceRole_[hand])&&
-            descendant(target.bones,ti,target.roles[hand]);
+            targetDescendant(ti,target.roles[hand]);
       }
       if(palm&&PalmBasis(sp(hand),sp(index+3),sp(index),sp(index+9),sourcePalm)&&
           PalmBasis(tp(hand),tp(index+3),tp(index),tp(index+9),targetPalm)) {
@@ -534,9 +719,9 @@ public:
         for(int joint=0;joint<3;++joint) {
           const int role=first+joint,parent=joint?role-1:hand;
           const int si=sourceRole_[role],ti=target.roles[role];
-          chain=chain&&si>=0&&ti>=0&&target.bones[ti].calibrated&&
+          chain=chain&&si>=0&&ti>=0&&size_t(ti)<target.bones.size()&&target.bones[ti].calibrated&&
               descendant(source.bones,si,sourceRole_[parent])&&
-              descendant(target.bones,ti,target.roles[parent]);
+              targetDescendant(ti,target.roles[parent]);
           nativeFingers_[role-24]=chain;
           if(chain)fingerBasis_[role-24]=NormQ(Conj(target.bones[target.roles[parent]].restRot)*
               (finger==0?thumbBasis:basis_));
@@ -554,9 +739,14 @@ public:
                            -1, -1, 25, 26, -1, 28, 29, -1, 31, 32, -1,
                            34, 35, -1, 37, 38, -1, 40, 41, -1, 43, 44,
                            -1, 46, 47, -1, 49, 50, -1, 52, 53, -1, 9};
+    // Parents at/above the head move the eyes in world space, not in their sockets.
+    std::set<int> headChain;
+    for(int role : {10,9,8,7,0})
+      for(int i=sourceRole_[role];i>=0&&size_t(i)<source.bones.size()&&headChain.insert(i).second;i=source.bones[i].parent) {}
     for (int r = 0; r < 55; r++) {
       int si = sourceRole_[r], ti = target.roles[r];
-      if (si < 0 || ti < 0)
+      if (si < 0 || size_t(si) >= source.bones.size() ||
+          ti < 0 || size_t(ti) >= target.bones.size())
         continue;
       Quat rest = target.bones[ti].restRot;
       int cr = child[r];
@@ -586,11 +776,23 @@ public:
           (cr < 0 || sourceRole_[cr] < 0 || target.roles[cr] < 0);
       if (terminalFinger && sourceRole_[r - 1] >= 0 && target.roles[r - 1] >= 0) {
         int sourceParent = source.bones[si].parent;
-        while (sourceParent >= 0 && sourceParent != sourceRole_[r - 1])
+        size_t sourceSteps = 0;
+        while (sourceParent >= 0 && size_t(sourceParent) < source.bones.size() &&
+               sourceParent != sourceRole_[r - 1] && sourceSteps <= source.bones.size()) {
           sourceParent = source.bones[sourceParent].parent;
-        int targetParent = target.bones[ti].parent;
-        while (targetParent >= 0 && targetParent != target.roles[r - 1])
-          targetParent = target.bones[targetParent].parent;
+          ++sourceSteps;
+        }
+        if (sourceParent != sourceRole_[r - 1])
+          sourceParent = -1;
+        int targetParent = parentOf(size_t(ti));
+        size_t targetSteps = 0;
+        while (targetParent >= 0 && size_t(targetParent) < target.bones.size() &&
+               targetParent != target.roles[r - 1] && targetSteps <= target.bones.size()) {
+          targetParent = parentOf(size_t(targetParent));
+          ++targetSteps;
+        }
+        if (targetParent != target.roles[r - 1])
+          targetParent = -1;
         // Explicit mappings can point at unrelated bones. Do not treat such
         // mappings as an anatomical finger chain or guess from child names.
         if (sourceParent >= 0 && targetParent >= 0)
@@ -598,18 +800,44 @@ public:
                        Conj(target.bones[targetParent].restRot) * rest);
       }
       alignedRest_[r] = rest;
+      for(bool mirror:{false,true}) {
+      if(r==21||r==22) {
+        bool fk=false;
+        std::set<int> seenEye;
+        for(int i=si;i>=0&&size_t(i)<source.bones.size()&&(i==si||!headChain.count(i))&&seenEye.insert(i).second;i=source.bones[i].parent) {
+          const auto &b=source.bones[i];
+          if(eval_.hasTrack(i,mirror))fk=true;
+          for(const auto &d:b.drivers)if(eval_.hasTrack(d.source,mirror))fk=true;
+          // PMX rotational grants consume local/append rotations, never the
+          // grant source's entire world-space parent chain.
+          size_t grantSteps=0;
+          for(const RigBone *g=&b;g->grant>=0&&size_t(g->grant)<source.bones.size()&&g->grantRotation&&g->grantWeight!=0&&grantSteps<=source.bones.size();++grantSteps) {
+            const auto &parent=source.bones[g->grant];
+            if(g->grantLocal||parent.grant<0) {fk|=eval_.hasTrack(g->grant,mirror);break;}
+            g=&parent;
+          }
+        }
+        eyeFk_[mirror][r-21]=fk;
+        bool aim=false;
+        for(const auto &a:source.aims)if(a.bone==si&&eval_.controlTracked(a.source,mirror))aim=true;
+        (mirror?mirrorAffected_:affected_)[r]=fk||aim;
+        continue;
+      }
       std::set<int> seen;
       std::function<bool(int)> affects = [&](int i) {
-        if (i < 0 || !seen.insert(i).second)
+        if (i < 0 || size_t(i) >= source.bones.size() || !seen.insert(i).second)
           return false;
         auto &b = source.bones[i];
-        return eval_.hasTrack(i) || affects(b.parent) ||
-               affects(b.grant);
+        if(eval_.hasTrack(i,mirror)||affects(b.parent)||affects(b.grant))return true;
+        for(const auto &d:b.drivers)if(eval_.hasTrack(d.source,mirror))return true;
+        for(const auto &a:source.aims)if(a.bone==i&&affects(a.source))return true;
+        return false;
       };
       // VMD omits neutral bones. A body clip still needs a coherent neutral
       // parent chain, including links driven exclusively by IK controllers.
-      affected_[r] =
+      (mirror?mirrorAffected_:affected_)[r] =
           affects(si) || (bodyMotion && r != 21 && r != 22 && r != 23);
+      }
     }
     output.localRot.resize(target.bones.size());
     output.worldRot.resize(target.bones.size());
@@ -619,9 +847,11 @@ public:
     // Use the aligned source rest pose, not arbitrary game idle/calibration
     // rotations. Convert to local space through the real parent hierarchy.
     neutralLocal_.resize(target.bones.size());
-    for (size_t i = 0; i < target.bones.size(); ++i) {
+    for (size_t step = 0; step < target.bones.size(); ++step) {
+      const size_t i = topological_ ? step : targetOrder_[step];
       const auto &b = target.bones[i];
-      Quat parent = b.parent >= 0 ? output.worldRot[b.parent] : Quat{};
+      const int par = parentOf(i);
+      Quat parent = par >= 0 ? output.worldRot[par] : Quat{};
       bool mapped = b.role >= 0 && b.role < 55 &&
                     sourceRole_[b.role] >= 0 && affected_[b.role];
       Quat rest = mapped ? alignedRest_[b.role] : NormQ(parent * b.localRot);
@@ -632,13 +862,16 @@ public:
   void sample(double frame, float scale, bool inPlace, float height,
               IkMode mode = IkMode::FollowMotion,
               const MotionAmplitude &amplitude = {},
-              const MotionCalibration &calibration = {}) {
-    eval_.sample(frame, mode);
+              const MotionCalibration &calibration = {},bool mirror=false) {
+    eval_.sample(frame, mode,mirror);
+    const auto &affected=mirror?mirrorAffected_:affected_;
+    for(int e=0;e<2;++e)output.eyeDriven[e]=target_->roles[21+e]>=0&&
+        (eyeFk_[mirror][e]||eval_.aimed(sourceRole_[21+e]));
     output.legIkActive = {false, false};
     output.rootOffset = {};
     output.sizingStatus.fill(0);
     int hip = sourceRole_[0];
-    if (hip >= 0 && affected_[0])
+    if (hip >= 0 && affected[0])
       output.rootOffset =
           basis_ * CalibratedTravel(eval_.pose.positions[hip] - source_->bones[hip].rest, calibration) *
           scale;
@@ -647,12 +880,15 @@ public:
       output.rootOffset.z = 0;
     }
     output.rootOffset.y += height;
-    for (size_t i = 0; i < target_->bones.size(); i++) {
+    for (size_t step = 0; step < target_->bones.size(); step++) {
+      const size_t i = topological_ ? step : targetOrder_[step];
       auto &b = target_->bones[i];
+      const int par = parentOf(i);
       output.localRot[i] = b.localRot;
       output.write[i] = false;
       int r = b.role;
-      if (r >= 0 && sourceRole_[r] >= 0 && affected_[r]) {
+      if (r >= 0 && sourceRole_[r] >= 0 &&
+          ((r==21||r==22)?output.eyeDriven[r-21]:affected[r])) {
         Quat desired = NormQ(basis_ * eval_.pose.rotations[sourceRole_[r]] *
                              Conj(basis_) * alignedRest_[r]);
         const int side=r>=39?1:0,hand=17+side;
@@ -671,15 +907,15 @@ public:
           desired=NormQ(output.worldRot[parentBone]*basis*relative*Conj(basis)*
               Conj(target_->bones[parentBone].restRot)*b.restRot);
         }
-        Quat parent = b.parent >= 0 ? output.worldRot[b.parent] : Quat{};
+        Quat parent = par >= 0 ? output.worldRot[par] : Quat{};
         output.localRot[i] = NormQ(Conj(parent) * desired);
         output.write[i] = true;
       }
       output.worldRot[i] =
-          b.parent >= 0 ? NormQ(output.worldRot[b.parent] * output.localRot[i])
-                        : output.localRot[i];
+          par >= 0 ? NormQ(output.worldRot[par] * output.localRot[i])
+                   : output.localRot[i];
       output.worldMatrix[i] =
-          (b.parent >= 0 ? output.worldMatrix[b.parent] : Matrix{}) *
+          (par >= 0 ? output.worldMatrix[par] : Matrix{}) *
           TRS(b.localPos, output.localRot[i], b.localScale);
       output.worldPos[i] = output.worldMatrix[i].position();
     }
@@ -692,10 +928,9 @@ public:
       int a = target_->roles[ar], b = target_->roles[br],
           c = target_->roles[cr], sc = sourceRole_[cr], sb = sourceRole_[br],
           saIndex = sourceRole_[ar];
-      std::string controller = side ? u8"右足IK" : u8"左足IK";
       if (a < 0 || b < 0 || c < 0 || sc < 0 || sb < 0 || saIndex < 0 ||
-          !affected_[ar] ||
-          !eval_.ikEnabled(source_->find(controller), frame, mode))
+          !affected[ar] ||
+          !eval_.ikEnabled(legIkController_[side], frame, mode))
         continue;
       Vec3 pa = output.worldPos[a], pb = output.worldPos[b],
            pc = output.worldPos[c];

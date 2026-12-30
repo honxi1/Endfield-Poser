@@ -7,6 +7,7 @@
 struct LayeredFrame {
   int x = 0, y = 0, width = 0, height = 0;
   uint64_t hash = 0;
+  RECT contentBounds = {};
 };
 
 class LayeredReadback {

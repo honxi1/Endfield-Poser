@@ -91,10 +91,10 @@ static void ClothDisplayAdaptProtected(eiem_cloth_display::Job *job,int count,vo
 }
 static void __fastcall ClothDisplaySetCount(eiem_cloth_display::Job *job,int count,void *method) {
   s_clothDisplaySetCount(job,count,method);
-  if(!job||!ClothOnMainThread()||s_clothInputUpdateDepth!=1||_ReturnAddress()!=s_clothDisplayCallsite)return;
+  if(!job||!ClothOnMainThread()||s_clothInputUpdateDepth!=1||POSER_HOOK_CALLER()!=s_clothDisplayCallsite)return;
   const auto roots=job->roots;
   for(unsigned actor=0;actor<ClothActorCount;++actor) {
-    const auto &view=s_clothDisplayViews.values[actor];if(!view||!view->Ready())continue;
-    ClothActorScope scope(actor);ClothDisplayAdaptProtected(job,count,_ReturnAddress(),roots);
+    const auto *view=s_clothDisplayViews.TryAt(actor);if(!view||!view->Ready())continue;
+    ClothActorScope scope(actor);ClothDisplayAdaptProtected(job,count,POSER_HOOK_CALLER(),roots);
   }
 }

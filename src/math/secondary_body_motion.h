@@ -13,6 +13,12 @@ inline float Clamp(float v,float lo,float hi,float fallback) {
 }
 struct Sample {Vec3 position;Quat rotation;};
 struct Result {Vec3 angle,offset;};
+// Blend after simulation so a touch never feeds back into spring velocity.
+inline Vec3 ContactOffset(Vec3 inertia,Vec3 contact,float weight,const Settings &cfg) {
+  if(!(weight>0) || !Finite(contact) || Dot(contact,contact)==0) return inertia;
+  const float amount=Clamp(weight,0,1,0)*Clamp(cfg.strength,0,3,0);
+  return Limited(inertia+contact*amount,Clamp(cfg.offsetLimit,0,.025f,.012f));
+}
 // World-space derivatives, body-space spring state. The sampled anchor is
 // reconstructed from the parent and its original offset, never our output.
 struct Spring {

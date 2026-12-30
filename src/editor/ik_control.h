@@ -20,6 +20,9 @@
 #include "math/quat_math.h"
 
 #include <cstring>
+#include <array>
+#include <map>
+#include <algorithm>
 
 struct IkLimb {
   const char *label;
@@ -45,6 +48,16 @@ static int g_selectedIk = -1;
 // 不要当成可用功能对外宣传，文档里按"实验性、默认关闭"来写。
 static bool g_ikFeatureEnabled = false;
 
+struct IkActorState {
+  std::array<IkLimb,4> limbs;
+  bool feature=false;
+};
+static const std::array<IkLimb,4> s_ikDefaults=[](){std::array<IkLimb,4> value;std::copy_n(g_ikLimbs,4,value.begin());return value;}();
+static std::map<void*,IkActorState> s_ikActors;
+static void IkSaveActorState() {
+  if(!g_charAnimator)return;
+  auto &saved=s_ikActors[g_charAnimator];std::copy_n(g_ikLimbs,4,saved.limbs.begin());saved.feature=g_ikFeatureEnabled;
+}
 static void *IkFindBone(HumanBodyBones b) {
   for (int i = 0; i < s_humanBoneCount; i++)
     if (s_humanBones[i].humanBone == b)
@@ -70,6 +83,18 @@ static void IkSnapToCurrent(IkLimb &L) {
   L.hasTarget = true;
 }
 
+// Opening the controller panel does not claim the pose. A limb must be enabled
+// and have all three live bone handles before the solver can write rotations.
+static bool IkOwnsPose() {
+  if (!g_ikFeatureEnabled || !g_frozen)
+    return false;
+  IkRefresh();
+  for (const IkLimb &limb : g_ikLimbs)
+    if (limb.enabled && limb.active)
+      return true;
+  return false;
+}
+
 // 换角色 / 换编辑目标时调用：控制器的**骨骼指针每帧会重绑**（IkRefresh），但
 // target/pole 是世界坐标快照，不重吸附的话手柄会停在上一个角色身上（表现就是
 // "控制器没适配新角色"）。这里：
@@ -77,11 +102,16 @@ static void IkSnapToCurrent(IkLimb &L) {
 //   - 没启用的肢体 → 清掉 hasTarget，避免画出上一个角色位置的手柄
 //   - 选中状态清空（选中的那个肢体的指针已经不属于新角色）
 static void IkOnCharacterChanged() {
+  auto saved=s_ikActors.find(g_charAnimator);
+  const auto &limbs=saved==s_ikActors.end()?s_ikDefaults:saved->second.limbs;
+  std::copy(limbs.begin(),limbs.end(),g_ikLimbs);
+  g_ikFeatureEnabled=saved!=s_ikActors.end()&&saved->second.feature;
   g_selectedIk = -1;
   IkRefresh();
   for (IkLimb &L : g_ikLimbs) {
-    if (L.active && L.enabled)
-      IkSnapToCurrent(L);
+    if (L.active && L.enabled) {
+      if(!L.hasTarget)IkSnapToCurrent(L);
+    }
     else
       L.hasTarget = false;
   }

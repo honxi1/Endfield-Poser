@@ -20,13 +20,11 @@ static HBITMAP g_layerBmp = nullptr;                // 32bpp 顶朝下 DIB
 static HGDIOBJ g_layerOldBmp = nullptr;
 static void *g_layerBits = nullptr;
 static int g_layerW = 0, g_layerH = 0;
-static int g_prevDirtyX = 0, g_prevDirtyY = 0;      // 上一帧上传到分层表面的矩形
-static int g_prevDirtyW = 0, g_prevDirtyH = 0;
+static RECT g_layerPresentedBounds = {};
+static RECT g_layerRetryBounds = {};
 // 分层路径：内容没变就不回读/不上传（面板静止时能省掉绝大部分 GPU→CPU 等待）
 static bool g_layerForcePresent = true;
 static unsigned long long g_layerLastHash = 0;
-static int g_layerLastX = -1, g_layerLastY = -1, g_layerLastW = 0,
-           g_layerLastH = 0;
 static double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b) {
   static double freq = 0.0;
   if (freq == 0.0) {
@@ -62,7 +60,8 @@ static void ReleaseLayerResources() {
   }
   if (g_layerBmp) { DeleteObject(g_layerBmp); g_layerBmp = nullptr; }
   g_layerBits = nullptr;
-  g_prevDirtyW = g_prevDirtyH = 0;
+  g_layerPresentedBounds = {};
+  g_layerRetryBounds = {};
   g_layerW = g_layerH = 0;
   g_layerForcePresent = true;
 }
@@ -168,7 +167,7 @@ static unsigned long long ImGuiContentHash() {
 }
 
 // （后者必须并进来，否则"被擦掉"的像素会残留在分层表面上）
-static bool LayeredDirtyRect(int &ox, int &oy, int &ow, int &oh) {
+static bool LayeredDirtyRect(LayeredFrame &frame) {
   ImDrawData *dd = ImGui::GetDrawData();
   float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
   if (dd) {
@@ -183,36 +182,21 @@ static bool LayeredDirtyRect(int &ox, int &oy, int &ow, int &oh) {
       }
     }
   }
-  int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  const RECT viewport{0, 0, g_layerW, g_layerH};
   if (maxx > minx && maxy > miny && minx < 1e29f) {
-    x0 = (int)floorf(minx) - 2;
-    y0 = (int)floorf(miny) - 2;
-    x1 = (int)ceilf(maxx) + 2;
-    y1 = (int)ceilf(maxy) + 2;
+    const RECT bounds{(LONG)floorf(minx) - 2, (LONG)floorf(miny) - 2,
+                      (LONG)ceilf(maxx) + 2, (LONG)ceilf(maxy) + 2};
+    IntersectRect(&frame.contentBounds, &bounds, &viewport);
   }
-  if (g_prevDirtyW > 0 && g_prevDirtyH > 0) {
-    if (g_prevDirtyX < x0) x0 = g_prevDirtyX;
-    if (g_prevDirtyY < y0) y0 = g_prevDirtyY;
-    if (g_prevDirtyX + g_prevDirtyW > x1) x1 = g_prevDirtyX + g_prevDirtyW;
-    if (g_prevDirtyY + g_prevDirtyH > y1) y1 = g_prevDirtyY + g_prevDirtyH;
-  }
-  // 裁到窗口范围
-  if (x0 < 0) x0 = 0;
-  if (y0 < 0) y0 = 0;
-  if (x1 > g_layerW) x1 = g_layerW;
-  if (y1 > g_layerH) y1 = g_layerH;
-  if (x1 - x0 <= 0 || y1 - y0 <= 0) {
-    g_prevDirtyW = g_prevDirtyH = 0;
-    return false;
-  }
-  ox = x0;
-  oy = y0;
-  ow = x1 - x0;
-  oh = y1 - y0;
-  g_prevDirtyX = ox;
-  g_prevDirtyY = oy;
-  g_prevDirtyW = ow;
-  g_prevDirtyH = oh;
+  // Clear pixels from the last displayed frame, then let the copy shrink again.
+  RECT dirty{};
+  UnionRect(&dirty, &frame.contentBounds, &g_layerPresentedBounds);
+  UnionRect(&dirty, &dirty, &g_layerRetryBounds);
+  if (IsRectEmpty(&dirty)) return false;
+  frame.x = dirty.left;
+  frame.y = dirty.top;
+  frame.width = dirty.right - dirty.left;
+  frame.height = dirty.bottom - dirty.top;
   return true;
 }
 
@@ -294,8 +278,8 @@ static bool PollLayeredFrame() {
   if (UpdateLayeredWindowIndirect(g_guiHwnd, &info)) {
     // Only a successful upload may suppress a subsequent retry.
     g_layerLastHash = frame.hash;
-    g_layerLastX = dx; g_layerLastY = dy;
-    g_layerLastW = dw; g_layerLastH = dh;
+    g_layerPresentedBounds = frame.contentBounds;
+    g_layerRetryBounds = {};
     g_layerForcePresent = false;
     TraceGuiStage(7, "layered upload complete");
   } else {
@@ -303,6 +287,7 @@ static bool PollLayeredFrame() {
     DWORD error=GetLastError();
     if (lastError != error) Log("[GUI] layered: upload failed error=%lu", error);
     lastError=error;
+    g_layerRetryBounds = dirty;
     g_layerForcePresent=true;
   }
   QueryPerformanceCounter(&t3);
@@ -313,11 +298,10 @@ static bool PollLayeredFrame() {
 static void PresentLayered() {
   if (!g_layerBits || !g_pLayerTex || g_layerReadback.Pending()) return;
   LayeredFrame frame;
-  if (!LayeredDirtyRect(frame.x, frame.y, frame.width, frame.height)) return;
+  if (!LayeredDirtyRect(frame)) return;
   frame.hash = ImGuiContentHash();
   if (!g_layerForcePresent && frame.hash == g_layerLastHash &&
-      frame.x == g_layerLastX && frame.y == g_layerLastY &&
-      frame.width == g_layerLastW && frame.height == g_layerLastH) {
+      EqualRect(&frame.contentBounds, &g_layerPresentedBounds)) {
     LayeredLogTiming(0, 0, 0, frame.width, frame.height, 1);
     return;
   }

@@ -5,6 +5,7 @@
 #include "cloth_bonecloth_profile.h"
 #include "cloth_bonecloth_short_policy.h"
 #include "cloth_bonecloth_strip_width_policy.h"
+#include "cloth_bonecloth_sleeve_reference.h"
 #include "../core/cloth_skin_guard.h"
 #include "../collision/cloth_response_frame.h"
 struct ClothBoneLocalMeshConfig {
@@ -44,8 +45,14 @@ inline bool ClothGeneratedSkinMatches(const float *weights,const int *indices,co
 }
 struct ClothBoneBodySphere {int bone;Vector3 center;float radius;float endRadius=0,length=0;
   Quaternion rotation{0,0,0,1};
+  // Some render palettes contain a limb twist but omit its animated parent.
+  // Use that verified direct-parent frame for contacts, never the twist output.
+  bool parentFrame=false;
   bool Capsule() const {return length>0;}
 };
+// One publisher owns the private mesh; bounded suppliers retain their native teams.
+constexpr int ClothSharedSkinBase=1024,ClothSharedSkinMaxRefs=128;
+struct ClothBoneSharedBinding {const char *component=nullptr;int bone=-1;};
 struct ClothBoneResponseFrame {
   eiem_cloth_response::Frame frame{};
   Vector3 center{},size{};
@@ -75,6 +82,16 @@ struct ClothBoneLocalRecipe {
   float rootRotation=-1;
   const float *distanceCurve=nullptr;
   bool runtimeGenerated=false;
+  const char *sharedSkinGroup=nullptr,*sharedPublisher=nullptr;
+  const ClothBoneSharedBinding *sharedBindings=nullptr;int sharedBindingCount=0;
+  bool sharedSkinSupplier=false,sourceSleeve=false;
+  bool SharedSkin() const {return runtimeGenerated&&sharedSkinGroup&&sharedPublisher&&
+      sharedBindingCount>=0&&sharedBindingCount<=ClothSharedSkinMaxRefs&&
+      (!sharedBindingCount||sharedBindings);}
+  bool SharedSupplier() const {return SharedSkin()&&sharedSkinSupplier&&sourceSleeve&&meshCount==0&&
+      originalCount==ClothSleeveSourceCount&&originalRoots==1&&depth==7&&addedCount==ClothSleeveParticles&&rootCount==1&&
+      !loop&&multipleLod&&!crossCount&&graphCount==1&&graphs&&graphs[0].faceCount==0&&
+      graphs[0].lineCount==ClothSleeveLinks&&bodyCoverage&&bodyAsset&&bodySphereCount==9;}
   bool ribbonSurface=false;
   int separatedPanels=0;
   bool separatedWidth=false;
@@ -82,6 +99,7 @@ struct ClothBoneLocalRecipe {
   size_t preservedVertices=0;
   bool sourcePanelFit=false;
   bool resampledPanel=false;
+  bool ReplacesSourceParticles() const {return resampledPanel||SharedSupplier();}
   const ClothBoneRendererAsset *bodyAsset=nullptr;
   const ClothBoneBodySphere *bodySpheres=nullptr;int bodySphereCount=0;
   bool sourceApronFit=false;
@@ -89,8 +107,8 @@ struct ClothBoneLocalRecipe {
   bool sourceBodyOnly=false;
   bool sourceShortSkin=false;
   bool sourceShortSides=false;
-  bool sourceCoatCalves=false;
-  bool sourceCoatTorso=false;
+  bool sourceCoatLegs=false;
+  bool sourceForkCoat=false;
   int nativeLayer=0;
   const char *layerPeer=nullptr;
   const ClothBoneResponseFace *layerFaces=nullptr;int layerFaceCount=0;
@@ -113,49 +131,42 @@ struct ClothBoneLocalRecipe {
       !nativeLayer&&!contactProducer&&!FittedSkin()&&!sourceShortSkin&&!sourceShortSides&&!sourceCoatWaist&&
       !resampledPanel&&!ribbonSurface&&!separatedPanels&&!separatedWidth&&!partialSurface&&!rootSkinTransition&&
       tetherStretch==0&&bendingStiffness<0&&rootRotation<0;}
-  bool RetainsSourceReference() const {return CoatWaistSkinOnly()||NativeBodyOnly()||ForkCoatBodyOnly();}
+  const eiem_cloth_graph::OrderContract *nativeGraphOrder=nullptr;
+  bool RetainsSourceReference() const {return CoatWaistSkinOnly()||NativeBodyOnly()||ForkCoatGraphOnly();}
   bool RetainsBindings() const {return CoatWaistSkinOnly();}
-  bool CoatCalfCoverage() const {
-    if(!sourceCoatCalves||!runtimeGenerated||nativeLayer||meshCount||!bodyCoverage||!bodyAsset||!bodyAsset->bones||
-        bodySphereCount!=(sourceCoatTorso?5:2)||!bodySpheres||!eiem_cloth_asset::SourceOriginalCoverageCoat(prefabSha,"MC_Endminm_Coat"))return false;
-    const char *names[]{"Bip001_L_Calf","Bip001_R_Calf"},*parents[]{"Bip001_L_Thigh","Bip001_R_Thigh"};
-    for(int n=0;n<2;++n){const auto &c=bodySpheres[n];if(c.bone<0||c.bone>=bodyAsset->boneCount)return false;
+  bool CoatLegCoverage() const {
+    if(!sourceCoatLegs||!runtimeGenerated||nativeLayer||meshCount||!bodyCoverage||!bodyAsset||!bodyAsset->bones||
+        bodySphereCount!=4||!bodySpheres||!eiem_cloth_asset::SourceOriginalCoverageCoat(prefabSha,"MC_Endminm_Coat"))return false;
+    const char *names[]{"Bip001_L_Calf","Bip001_R_Calf","Bip001_L_Thigh","Bip001_R_Thigh"};
+    const char *parents[]{"Bip001_L_Thigh","Bip001_R_Thigh","Bip001_Pelvis","Bip001_Pelvis"};
+    for(int n=0;n<4;++n){const auto &c=bodySpheres[n];if(c.bone<0||c.bone>=bodyAsset->boneCount)return false;
       const auto &b=bodyAsset->bones[c.bone];
       const auto &q=c.rotation;const double norm=double(q.x)*q.x+double(q.y)*q.y+double(q.z)*q.z+double(q.w)*q.w;
       if(!b.name||!b.parent||strcmp(b.name,names[n])||strcmp(b.parent,parents[n])||!c.Capsule()||
           !std::isfinite(c.center.x)||!std::isfinite(c.center.y)||!std::isfinite(c.center.z)||!std::isfinite(norm)||std::abs(norm-1)>.001||
           !std::isfinite(c.radius)||!std::isfinite(c.endRadius)||!std::isfinite(c.length)||
-          c.radius<=0||c.radius>.25f||c.endRadius<=0||c.endRadius>=c.radius||c.length<=c.radius+c.endRadius||c.length>1)return false;
+          c.radius<=0||c.radius>.25f||c.endRadius<=0||(n<2?c.endRadius>=c.radius:c.endRadius!=c.radius)||
+          c.length<=c.radius+c.endRadius||c.length>1)return false;
     }
-    return true;
+    const auto &a=bodySpheres[2],&b=bodySpheres[3];
+    return std::abs(a.radius-b.radius)<1e-6&&std::abs(a.endRadius-b.endRadius)<1e-6&&std::abs(a.length-b.length)<1e-6&&
+        std::abs(a.center.x-b.center.x)<1e-6&&std::abs(a.center.y-b.center.y)<1e-6&&std::abs(a.center.z)<1e-6&&std::abs(b.center.z)<1e-6&&
+        a.center.x<0&&std::abs(a.rotation.x)+std::abs(a.rotation.y)+std::abs(a.rotation.z)<1e-6&&
+        std::abs(b.rotation.x)+std::abs(b.rotation.y)+std::abs(b.rotation.z)<1e-6;
   }
-  bool CoatTorsoCoverage() const {
-    const bool male=eiem_cloth_asset::SourceOriginalCoverageCoat(prefabSha,"MC_Endminm_Coat");
-    if(!sourceCoatTorso||!runtimeGenerated||nativeLayer||meshCount||!bodyCoverage||!bodyAsset||!bodyAsset->bones||!bodySpheres||
-        (male?!CoatCalfCoverage():(!eiem_cloth_asset::SourceForkCoatBody(prefabSha,"MC_Coat")||sourceCoatCalves))||
-        bodySphereCount!=(male?5:2))return false;
-    const char *names[]{"Bip001_Pelvis","Bip001_Spine1","Bip001_Spine"},*parents[]{"Bip001","Bip001_Spine","Bip001_Pelvis"};
-    for(int n=male?0:1;n<3;++n){const auto &c=bodySpheres[(male?2:-1)+n];if(c.bone<0||c.bone>=bodyAsset->boneCount)return false;
-      const auto &b=bodyAsset->bones[c.bone];const auto &q=c.rotation;
-      const double norm=double(q.x)*q.x+double(q.y)*q.y+double(q.z)*q.z+double(q.w)*q.w;
-      if(!b.name||!b.parent||strcmp(b.name,names[n])||strcmp(b.parent,parents[n])||!c.Capsule()||
-          !std::isfinite(c.center.x)||!std::isfinite(c.center.y)||!std::isfinite(c.center.z)||!std::isfinite(norm)||std::abs(norm-1)>.001||
-          !std::isfinite(c.radius)||!std::isfinite(c.endRadius)||!std::isfinite(c.length)||c.radius<.06f||c.radius>.16f||
-          c.endRadius!=c.radius||c.length<=2*c.radius||c.length>.5f)return false;
-    }
-    return true;
-  }
-  bool ForkCoatBodyOnly() const {return CoatTorsoCoverage()&&!sourceCoatCalves&&!loop&&multipleLod&&
+  bool ForkCoatGraphOnly() const {return sourceForkCoat&&runtimeGenerated&&!sourceCoatLegs&&!loop&&multipleLod&&
+      eiem_cloth_asset::SourceForkCoatIdentity(prefabSha,"MC_Coat")&&
+      !bodyCoverage&&!bodyAsset&&!bodySphereCount&&!bodySpheres&&!nativeLayer&&!meshCount&&
       originalCount==70&&originalRoots==5&&rootCount==5&&depth==6&&!addedCount&&!crossCount&&graphs&&graphCount>0&&
       !separatedPanels&&!separatedWidth&&!FittedSkin()&&!sourceShortSkin&&!sourceShortSides&&!sourceCoatWaist&&!sourceBodyOnly&&
       !resampledPanel&&!ribbonSurface&&!partialSurface&&!rootSkinTransition&&!contactProducer&&radiusCurve&&distanceCurve&&
       tetherStretch==0&&bendingStiffness<0&&rootRotation<0;}
   bool NativePanelsOnly() const {return runtimeGenerated&&separatedPanels>=2&&separatedPanels<=ClothBoneMaxSeparatedPanels&&!loop&&
-      !separatedWidth&&meshCount==0&&(!bodyCoverage||(nativeLayer==2&&bodyAsset&&bodySphereCount==2)||(CoatCalfCoverage()&&(!sourceCoatTorso||CoatTorsoCoverage())))&&!FittedSkin()&&!sourceShortSkin&&!resampledPanel&&!ribbonSurface;}
+      !separatedWidth&&meshCount==0&&(!bodyCoverage||(nativeLayer==2&&bodyAsset&&bodySphereCount==2)||CoatLegCoverage())&&!FittedSkin()&&!sourceShortSkin&&!resampledPanel&&!ribbonSurface;}
   bool NativeRibbonWidth() const {return runtimeGenerated&&separatedWidth&&separatedPanels==3&&!loop&&
       originalCount==45&&originalRoots==7&&depth==6&&addedCount==74&&rootCount==23&&meshCount>0&&meshCount<=8&&
       !bodyCoverage&&!nativeLayer&&!FittedSkin()&&!sourceShortSkin&&!resampledPanel&&!ribbonSurface;}
-  bool NativeSkinRetained() const {return NativeBodyOnly()||ForkCoatBodyOnly()||NativePanelsOnly()||(sourceShortSkin&&runtimeGenerated&&(!loop||sourceShortSides)&&
+  bool NativeSkinRetained() const {return SharedSupplier()||NativeBodyOnly()||ForkCoatGraphOnly()||NativePanelsOnly()||(sourceShortSkin&&runtimeGenerated&&(!loop||sourceShortSides)&&
       separatedPanels>=0&&separatedPanels<=3&&meshCount==0&&!bodyCoverage&&!FittedSkin()&&!resampledPanel&&!ribbonSurface);}
   bool SourcePoseLease() const {return FittedSkin()||sourceShortSkin;}
   size_t fixedSkinVertices=0;

@@ -9,7 +9,9 @@ struct Request {
   static constexpr size_t MaxHeader = 16 * 1024, MaxBody = 1024 * 1024;
   std::string bytes, method, path, body, error;
   size_t bodyStart = 0, bodySize = 0;
-  bool parsed = false;
+  bool parsed = false, hasOrigin = false;
+  size_t maxBody=MaxBody;
+  explicit Request(size_t limit=MaxBody):maxBody(limit){}
   State state = State::Waiting;
   State fail(const char* why) { error = why; return state = State::Invalid; }
   static std::string lower(std::string s) {
@@ -22,7 +24,7 @@ struct Request {
   }
   State append(const char* data, size_t count) {
     if (state != State::Waiting) return state;
-    if (count > MaxHeader + MaxBody - bytes.size()) return fail("Request too large");
+    if (count > MaxHeader + maxBody - bytes.size()) return fail("Request too large");
     bytes.append(data, count);
     if (!parsed) {
       auto end = bytes.find("\r\n\r\n");
@@ -45,6 +47,7 @@ struct Request {
         if (colon == std::string::npos || colon >= next || colon == p) return fail("Invalid header");
         auto name = lower(bytes.substr(p,colon-p));
         auto value = trim(bytes.substr(colon+1,next-colon-1));
+        if (name == "origin")hasOrigin=true;
         if (name == "transfer-encoding") return fail("Transfer encoding unsupported");
         if (name == "content-length") {
           if (hasLength || value.empty()) return fail("Invalid Content-Length");
@@ -52,7 +55,7 @@ struct Request {
           for (char c : value) {
             if (c < '0' || c > '9') return fail("Invalid Content-Length");
             size_t digit = size_t(c-'0');
-            if (bodySize > (MaxBody-digit)/10) return fail("Body too large");
+            if (digit > maxBody || bodySize > (maxBody-digit)/10) return fail("Body too large");
             bodySize = bodySize*10+digit;
           }
         }

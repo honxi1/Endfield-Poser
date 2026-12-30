@@ -65,6 +65,17 @@ static bool ClothLayerSolverLayout(void **asms,size_t count,unsigned char *(&man
   managed[0]=kernel?(unsigned char*)((MInfo*)kernel)->mp:nullptr;
   managed[1]=index?(unsigned char*)((MInfo*)index)->mp:nullptr;
   auto code=whole?(unsigned char*)((MInfo*)whole)->mp:nullptr;
+  if(s_clothInputBoundary1125 || s_clothInputBoundary163) {
+    using namespace poser_cloth_optional;
+    const auto &kernelProfile=s_clothInputBoundary1125?LayerKernel1125:LayerKernel163;
+    const auto &indexProfile=s_clothInputBoundary1125?LayerIndex1125:LayerIndex163;
+    const auto &wholeProfile=s_clothInputBoundary1125?LayerWhole1125:LayerWhole163;
+    return poser_cloth_boundary::MappedMethodProfile(hGA,managed[0],kernelProfile) &&
+        poser_cloth_boundary::MappedMethodProfile(hGA,managed[1],indexProfile) &&
+        poser_cloth_boundary::MappedMethodProfile(hGA,code,wholeProfile) &&
+        ClothContactUniqueCall(code,wholeProfile.ranges[0].bytes,indexProfile.ranges[0].bytes,
+            indexProfile.ranges[0].hash,"point-solver-index-caller-reviewed")==managed[1];
+  }
   return ClothContactRequireCode("point-solver-kernel",managed[0],1766,0x4ef36188cbdd058aULL) &&
       ClothContactRequireCode("point-solver-index",managed[1],1789,0x96bd6a931bd13a17ULL) &&
       ClothContactRequireCode("point-solver-whole",code,62,0x6dde1006dd25ed56ULL) &&
@@ -79,7 +90,7 @@ struct ClothLayerInstallState {
 static bool ClothInstallLayerOrderMainThread() {
   if(!ClothOnMainThread() || !s_clothSurfaceAtBoundary || s_clothInputUpdateDepth!=1 || !s_clothInputHooks)return false;
   auto &s=s_clothLayerInstall;
-  const size_t lengths[]{2644,1708,2643,1733,1766,1789};
+  const size_t lengths[]{2644,1708,2643,1733,1766,(s_clothInputBoundary1125||s_clothInputBoundary163)?1804u:1789u};
   if(s_clothLayerInstalled.load(std::memory_order_acquire)) {
     for(unsigned n=0;n<6;++n)if(!ClothLayerBody(n<4?s.burst:hGA,s.targets[n],{lengths[n],s.patched[n]}))
       return ClothLayerInstallReject("installed-code-changed");
@@ -98,6 +109,29 @@ static bool ClothInstallLayerOrderMainThread() {
   for(unsigned n=0;n<6;++n)for(unsigned k=0;k<n;++k)if(s.targets[n]==s.targets[k])
     return ClothLayerInstallReject("consumer-alias-unconfirmed");
   const double validated=ClothInstallClockMs();
+#ifdef POSER_APPLEPIE
+  poser_aph::Queue({
+    poser_aph::Site<1120, &ClothLayerKernelHook<0>>(s.targets[0], &s_clothLayerOriginal[0],
+        "void(next*,contact*,i32*,i32*,i32)", "Cloth layer kernel 0"),
+    poser_aph::Site<1121, &ClothLayerKernelHook<1>>(s.targets[1], &s_clothLayerOriginal[1],
+        "void(next*,contact*,i32*,i32*,i32)", "Cloth layer kernel 1"),
+    poser_aph::Site<1122, &ClothLayerJobHook<2>>(s.targets[2], &s_clothLayerOriginal[2],
+        "void(Job*,i32)", "Cloth layer job 2"),
+    poser_aph::Site<1123, &ClothLayerJobHook<3>>(s.targets[3], &s_clothLayerOriginal[3],
+        "void(Job*,i32)", "Cloth layer job 3"),
+    poser_aph::Site<1124, ClothLayerManagedKernelHook>(s.targets[4], &s_clothLayerOriginal[4],
+        "void(next*,contact*,i32*,i32*,i32,MethodInfo*)", "Cloth layer managed kernel"),
+    poser_aph::Site<1125, ClothLayerManagedJobHook>(s.targets[5], &s_clothLayerOriginal[5],
+        "void(Job*,i32,MethodInfo*)", "Cloth layer managed job")},
+    [validated,lengths](bool ok) {
+      auto& install = s_clothLayerInstall;
+      if (!ok) { s_clothLayerInstalled.store(false); ClothLayerInstallReject("consumer-hook-install-failed"); return; }
+      for (unsigned n=0;n<6;++n) install.patched[n]=eiem_cloth_input::Fingerprint(install.targets[n],lengths[n]);
+      s_clothLayerInstalled.store(true,std::memory_order_release);
+      Log("[CLOTH-LAYER-ORDER] APH installed installMs=%g", ClothInstallClockMs()-validated);
+    });
+  return false;
+#else
   void *detours[]{(void*)ClothLayerKernelHook<0>,(void*)ClothLayerKernelHook<1>,
       (void*)ClothLayerJobHook<2>,(void*)ClothLayerJobHook<3>,(void*)ClothLayerManagedKernelHook,(void*)ClothLayerManagedJobHook};
   unsigned created=0;bool ok=true;
@@ -116,6 +150,8 @@ static bool ClothInstallLayerOrderMainThread() {
   s_clothLayerInstalled.store(true,std::memory_order_release);
   Log("[CLOTH-INSTALL-COST] adapter=layer validateMs=%g createMs=%g enableMs=%g enableBatches=1",
       validated-started,createdAt-validated,ClothInstallClockMs()-createdAt);
-  Log("[CLOTH-LAYER-ORDER] stage=installed scope=owned-point-solver-input BurstConsumers=4 managedFallbacks=2 nativeContactListWrites=0 workerUnityCalls=0 originalSolver=1 dispatchObserved=0");
+  Log("[CLOTH-LAYER-ORDER] stage=installed profile=%s scope=owned-point-solver-input BurstConsumers=4 managedFallbacks=2 nativeContactListWrites=0 workerUnityCalls=0 originalSolver=1 dispatchObserved=0",
+      s_clothInputBoundary1125?"2026-11":s_clothInputBoundary163?"1.6.3":"legacy");
   return true;
+#endif
 }

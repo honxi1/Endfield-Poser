@@ -1,5 +1,7 @@
 #pragma once
 #include "editor/panel_scale.h"
+static bool &MmdActorGazeCamera();
+static float &MmdActorGazeStrength();
 
 // Task 4.1：面部 BlendShape 面板。
 // 按网格（CollapsingHeader）分组展示全部形态键滑条（0-100），拖动实时写入；
@@ -18,7 +20,7 @@ static char g_mmdFaceFilter[128] = "";
 static void DrawMmdFaceSection() {
   SMCManualPrepare();
   auto &face=s_manualFace;
-  bool playing=MmdOwnsPose();
+  bool playing=MmdOwnsCurrentActor();
   bool ready=SMCSectionReady()&&s_faceBonesCaptured&&s_driveBaseReady&&!s_captureNeutral;
   ImGui::BeginChild("##mmd-face-list",ImVec2(0,0),false);
   ImGui::TextWrapped(face.profile?u8"当前角色：%s":u8"当前角色暂无专属表情，使用固定映射",face.profile?face.profile->label.c_str():"");
@@ -36,7 +38,7 @@ static void DrawMmdFaceSection() {
   ImGui::SetNextItemWidth((std::max)(poser_ui::Scale(80),ImGui::GetContentRegionAvail().x-poser_ui::Scale(94)));
   float strength=face.strength*100;
   if(ImGui::SliderFloat(u8"整体强度",&strength,0,200,"%.0f%%",ImGuiSliderFlags_AlwaysClamp)) {face.strength=strength*.01f;face.applied=true;}
-  if(ImGui::Button(u8"全部归零"))face.clear();
+  if(ImGui::Button(u8"全部归零")){face.clear();poser_blush::previewEnabled=false;}
   ImGui::SameLine();ImGui::TextDisabled(u8"可叠加多个表情");
   ImGui::EndDisabled();
   const char *groups[]={"",u8"眉毛",u8"眼睛",u8"嘴部",u8"其他"};
@@ -103,6 +105,7 @@ static void DrawSMCSection() {
   ImGui::SameLine();
   if (ImGui::SmallButton(u8"\u5168\u90e8\u5f52\u96f6")) {
     SMCRestoreWeights();
+    poser_blush::previewEnabled=false;
     SMCFaceSetDriving(true);
   }
   ImGui::SameLine();
@@ -176,15 +179,15 @@ static void DrawGameMorphPanel() {
 
 static void DrawGazeSection() {
   if(!ImGui::CollapsingHeader(u8"眼睛朝向",ImGuiTreeNodeFlags_DefaultOpen))return;
-  ImGui::Checkbox(u8"MMD 播放时锁定摄像机",&poser_gaze::motionLock);
-  if(poser_gaze::motionLock) {
-    ImGui::SliderFloat(u8"锁定强度",&poser_gaze::motionStrength,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+  ImGui::Checkbox(u8"MMD 播放时锁定摄像机",&MmdActorGazeCamera());
+  if(MmdActorGazeCamera()) {
+    ImGui::SliderFloat(u8"锁定强度",&MmdActorGazeStrength(),0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
     ImGui::TextDisabled(u8"单人 / 多人共用；0 保留动作眼神，1 看向镜头。");
   }
   bool ready=poser_gaze::binding.basis.ready&&poser_gaze::binding.owner==g_charAnimator&&
       poser_gaze::binding.generation==s_faceGeneration;
-  const bool motionOverride=poser_gaze::motionLock&&MmdOwnsPose();
-  if(motionOverride)ImGui::TextDisabled(u8"MMD 锁定生效中，跟踪设置仍可调整。");
+  const bool motionOverride=MmdActorGazeCamera()&&MmdOwnsCurrentActor();
+  if(motionOverride)ImGui::TextDisabled(u8"MMD 锁定生效中，校正与限位仍可调整。");
   auto profile=poser_gaze::ProfileFor();
   ImGui::BeginDisabled(!ready||motionOverride);
   int mode=int(poser_gaze::settings.mode);
@@ -274,14 +277,14 @@ static void DrawGazeSection() {
 }
 static void DrawMorphPanel() {
   DrawGazeSection();
-  ImGui::BeginDisabled(MmdOwnsPose());
+  ImGui::BeginDisabled(MmdOwnsCurrentActor());
   if (ImGui::Button(u8"游戏表情")) SMCManualMode(false);
   ImGui::SameLine();
   if (ImGui::Button(u8"MMD 表情")) SMCManualMode(true);
   ImGui::EndDisabled();
   if(s_mmdFaceMode)DrawMmdFaceSection();
   else {
-    ImGui::BeginDisabled(MmdOwnsPose());
+    ImGui::BeginDisabled(MmdOwnsCurrentActor());
     DrawGameMorphPanel();
     ImGui::EndDisabled();
   }

@@ -131,7 +131,7 @@ static bool ClothAutoCaptureInput(void *entity,void *animator,ClothInstance *ins
   for(const auto p:authored)for(int n=0;n<p->rendererCount;++n)out.reservedRenderers.insert({p->renderers[n].name,p->renderers[n].parent?p->renderers[n].parent:""});
   for(int n=0;n<instanceCount;++n){if(reserved.count(n))continue;auto &i=instances[n];auto bbc=ClothTarget(i.ref);void *data=nullptr,*list=nullptr;
     if(!bbc||!ClothInvoke(i.api.serialize,bbc,nullptr,data)||!holds.Add(data)||!CollisionField(data,"rootBones","System.Collections.Generic.List<UnityEngine.Transform>",list)||!holds.Add(list))return false;
-    const int count=CollisionCount(list);if(count<0||count>128)return false;if(count>16||count<1||(count==1&&strcmp(i.name,"MC_Seraph_Skirt_Ribbon")))continue;
+    const int count=CollisionCount(list);if(count<0||count>128)return false;if(count>16||count<1||(count==1&&strcmp(i.name,"MC_Seraph_Skirt_Ribbon")&&!eiem_cloth_asset::JsspsiSleeveName(i.name)))continue;
     if(!hips||!left||!right||!spine)return false;
     bool waist=true;for(int k=0;k<count;++k){auto t=CollisionItem(list,k,"UnityEngine.Transform");bool attached=false;
       for(int depth=0;t&&depth<128;++depth){if(t==left||t==right)break;if(t==hips){attached=depth>0;break;}t=CollisionParent(t);}waist&=attached;}
@@ -179,8 +179,7 @@ static int ClothAutoPrepare(const std::set<int> &reserved,const std::vector<cons
     Log("[CLOTH-AUTO] stage=capture ok=%d mainThreadMs=%.3f components=%zu renderers=%zu",captured,frequency.QuadPart?1000.*double(end.QuadPart-start.QuadPart)/frequency.QuadPart:0.,job->query.cloths.size(),job->query.renderers.size());
     Log("[CLOTH-AUTO] sourceLocator=%s modelPath=%s",job->query.modelPath.empty()?"full-binding-search":"owner-model-component",job->query.modelPath.empty()?"unavailable":job->query.modelPath.c_str());
     if(!captured){s_clothAutoNoRenderableSources=!strcmp(captureIssue,"owner-renderers-empty");ClothAutoClearSources();Log("[CLOTH-AUTO] stage=capture reason=%s authoredPreserved=1 completeEmpty=%d",captureIssue,int(s_clothAutoNoRenderableSources));return 1;}
-    if(job->query.renderers.empty())return 1;
-    if(!ClothOwns(state.owner)||state.stopRequested)return 1;
+    if(job->query.renderers.empty()||!ClothOwns(state.owner)||state.stopRequested){ClothAutoClearSources();return 1;}
     if(!StartJob(job)){ClothAutoClearSources();Log("[CLOTH-AUTO] stage=prepare reason=worker-start-failed win32=%lu",GetLastError());return 1;}
     s_clothAutoJob=std::move(job);s_clothAutoLease.reset();ClothBoneNote("reading-current-outfit-source-original-simulation-retained");
     Log("[CLOTH-AUTO] stage=start session=%llu generation=%llu command=%u components=%zu renderers=%zu workerUnityCalls=0 singleDLL=1",
@@ -188,6 +187,15 @@ static int ClothAutoPrepare(const std::set<int> &reserved,const std::vector<cons
   }
   if(!s_clothAutoJob->done.load(std::memory_order_acquire)||!acceptResult){s_clothAutoWaiting=true;return 0;}
   if(!JobMatches(*s_clothAutoJob,state.owner.session,state.owner.generation,state.command,state.owner.backend,state.owner.character)||!ClothOwns(state.owner)||(!s_clothAutoDeferred&&state.stopRequested))return 1;
+  if(ClothInstalledOnly()) {
+    const auto &job=*s_clothAutoJob;
+    const bool valid=job.error.empty()&&job.result&&eiem_cloth_source::InstalledResult(*job.result);
+    const auto &axes=job.query.capsuleDirections;
+    Log("[MMD] cloth slot=%u installed candidates=%zu axes=%d/%d/%d verified=%d reason=%s",
+        s_clothActorIndex,job.result?job.result->profiles.size():0,axes[0],axes[1],axes[2],int(valid),
+        !job.error.empty()?job.error.c_str():valid?"source-checked":"invalid-generated-input");
+    if(!valid){ClothAutoCancel();s_clothAutoLease.reset();return 1;}
+  }
   if(!ClothAutoSourceCurrent()){Log("[CLOTH-AUTO] stage=discard reason=owner-Process-SerializeData-or-renderer-replaced originalUnchanged=1");ClothAutoCancel();s_clothAutoLease.reset();return 1;}
   s_clothAutoLease=s_clothAutoJob->result;
   ClothAutoClearSources();
@@ -200,6 +208,6 @@ static int ClothAutoPrepare(const std::set<int> &reserved,const std::vector<cons
       s_clothAutoLease->meshReads,s_clothAutoLease->meshCacheHits,(unsigned long long)s_clothAutoLease->meshDecodeMs,s_clothAutoLease->meshCacheBytes);
   if(s_clothAutoLease)for(const auto &p:s_clothAutoLease->profiles){const auto dense=p->view.generatedLocal;size_t changed=0;int packed=0,floating=0;
     if(dense)for(int k=0;k<dense->meshCount;++k){changed+=dense->meshes[k].skinVertices;packed+=dense->meshes[k].generatedWeights!=nullptr;floating+=dense->meshes[k].generatedFloatWeights!=nullptr;}
-    Log("[CLOTH-AUTO] stage=generated-shape component=%s originalBones=%d candidatePoints=%d nativeFaces=%d addedBones=%d privateMeshes=%d changedSkinVertices=%zu partialSourceRegions=%d preservedRegionVertices=%zu packedMeshes=%d floatMeshes=%d sourcePanelFit=%d sourceApronFit=%d originalNativePoints=%d verifiedInputAnchors=%d belowWaistFixedSkinVertices=%zu source=installed-runtime-bytes catalogBoneTablesUsed=0 resampledLongPanel=%d fittedBodyShapes=%d originalCapsuleWrites=0 visualVerified=0",p->view.component,p->view.boneCount,(dense&&dense->resampledPanel?0:dense&&dense->sourceShortSkin?p->view.boneCount:p->view.EffectiveCount()+eiem_cloth_asset::SourceUpperCoatPromoted(p->view)+(dense&&dense->sourcePanelFit?eiem_cloth_asset::SourcePanelPromotedCount(p->view):0))+(dense?dense->addedCount:0),dense?dense->graphs[0].faceCount:p->view.FaceCount(),dense?dense->addedCount:0,dense?dense->meshCount:0,changed,dense&&dense->partialSurface,dense?dense->preservedVertices:0,packed,floating,dense&&dense->sourcePanelFit,dense&&dense->sourceApronFit,p->view.OriginalCount(),p->view.inputAnchorCount,dense?dense->fixedSkinVertices:0,dense&&dense->resampledPanel,dense?dense->bodySphereCount:0);}
+    Log("[CLOTH-AUTO] stage=generated-shape component=%s originalBones=%d candidatePoints=%d nativeFaces=%d addedBones=%d privateMeshes=%d changedSkinVertices=%zu partialSourceRegions=%d preservedRegionVertices=%zu packedMeshes=%d floatMeshes=%d sourcePanelFit=%d sourceApronFit=%d originalNativePoints=%d verifiedInputAnchors=%d belowWaistFixedSkinVertices=%zu source=installed-runtime-bytes catalogBoneTablesUsed=0 resampledLongPanel=%d fittedBodyShapes=%d originalCapsuleWrites=0 visualVerified=0",p->view.component,p->view.boneCount,(dense&&dense->ReplacesSourceParticles()?0:dense&&dense->sourceShortSkin?p->view.boneCount:p->view.EffectiveCount()+eiem_cloth_asset::SourceUpperCoatPromoted(p->view)+(dense&&dense->sourcePanelFit?eiem_cloth_asset::SourcePanelPromotedCount(p->view):0))+(dense?dense->addedCount:0),dense?dense->graphs[0].faceCount:p->view.FaceCount(),dense?dense->addedCount:0,dense?dense->meshCount:0,changed,dense&&dense->partialSurface,dense?dense->preservedVertices:0,packed,floating,dense&&dense->sourcePanelFit,dense&&dense->sourceApronFit,p->view.OriginalCount(),p->view.inputAnchorCount,dense?dense->fixedSkinVertices:0,dense&&dense->resampledPanel,dense?dense->bodySphereCount:0);}
   return 1;
 }

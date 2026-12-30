@@ -4,6 +4,7 @@
 #pragma once
 #include "math/cloth_state.h"
 #include "math/cloth_playback_start.h"
+#include "interaction/cloth_motion.h"
 #include "core/game_hooks.h"
 #include "game/skeleton.h"
 #include <atomic>
@@ -21,6 +22,7 @@
 static DWORD (*s_clothThreadId)() = nullptr;
 struct ClothActorRequest {
   eiem_playback::StartGate gate;
+  interaction::ClothMotion live;
   const char *preparationReason="idle";
   bool requested=false,allowAnchorCapture=false;
   uint64_t generation=0;
@@ -298,6 +300,8 @@ struct ClothInstance {
   ClothPoseProbe poseProbes[8]{};
   bool anchorsCaptured = false, anchorsPolling = false;
   bool skirt = false;
+  uint32_t ribbonData=0,ribbonOriginal=0,ribbonCopy=0;
+  bool ribbonAdjusted=false,ribbonChecked=false;
   uint64_t nextPoll = 0, colliderDeadline = 0, lastObservedAt = 0;
   bool wasSuspended = false;
   unsigned processChanges = 0;
@@ -356,7 +360,7 @@ struct ClothSession {
 static ClothActorBank<ClothSession> s_clothActors;
 #define s_cloth (s_clothActors.Get())
 static bool ClothActorEngaged(unsigned slot) {
-  const auto &p=s_clothActors.values[slot];
+  const auto *p=s_clothActors.TryAt(slot);
   return p && (p->active || p->releasing);
 }
 static bool ClothSquadRestoring();
@@ -673,7 +677,7 @@ static bool ClothWriteCollider(ClothColliderOriginal &c, bool restore) {
       }
     }
   }
-  c.changed = true;
+  if (!restore) c.changed = true;
   __try {
     memcpy((char *)obj + c.centerOff, &center, sizeof(center));
     memcpy((char *)obj + c.separationOff, &separation, sizeof(separation));
@@ -805,7 +809,7 @@ static bool ClothApplyColliders(ClothInstance &i, bool dirty, uint64_t now) {
 #include "cloth/core/cloth_collision.h"
 
 static bool ClothRestore() {
-  if (ClothBoneLeased()) return false;
+  if (ClothBoneLeased()||ClothAttachmentPending()||ClothCalfPending()||ClothSiEnvelopePending()) return false;
   bool ok = true, parametersChanged = false;
   for (size_t n = 0; n < s_cloth.anchors.count; ++n)
     ok &= ClothRestoreAnchor(s_cloth.anchors.entries[n].value);
@@ -816,6 +820,7 @@ static bool ClothRestore() {
   for (int n = 0; n < s_cloth.count; ++n) {
     ClothInstance &i = s_cloth.instances[n];
     void *obj = nullptr, *unused = nullptr;
+    ok &= ClothRestoreRibbonResponse(i);
     const auto life = ClothInspect(i.ref, obj);
     if (life == ClothLife::Unreadable) { ok = false; continue; }
     if (life == ClothLife::Destroyed) continue;
@@ -862,6 +867,7 @@ static bool ClothRestore() {
         il2cpp_gchandle_free(s_cloth.instances[n].processHandle);
       if (s_cloth.instances[n].weightSerializeHandle)
         il2cpp_gchandle_free(s_cloth.instances[n].weightSerializeHandle);
+      ClothFreeRibbonResponse(s_cloth.instances[n]);
       for (int p = 0; p < s_cloth.instances[n].poseProbeCount; ++p)
         ClothFree(s_cloth.instances[n].poseProbes[p].ref);
     }
@@ -1257,10 +1263,16 @@ static void ClothDrainCancellation() {
 }
 static void ClothBegin(bool explicitPlay = false) {
   if (!ClothOnMainThread() || s_clothBusy) return;
-  if(s_clothRequested && ClothEnhancementSetting().load() &&
+  if(g_clothPlaybackGate.Fallback()) {
+    if(!s_clothRequested || s_cloth.active || s_cloth.failed ||
+       !g_clothPlaybackGate.NativeLiveReady(s_clothRequestGeneration,uintptr_t(ClothHostEntity()),
+         s_ClothActorRequest.Get().live.active(),s_cloth.releasing || ClothBonePending() || ClothBoneLeased())) return;
+    explicitPlay=false;
+  }
+  if(s_clothRequested && ClothEnhancementEnabled() &&
       (!s_cloth.active || !ClothOwns(s_cloth.owner))) {
     auto &gate=g_clothPlaybackGate;
-    if(gate.State()==eiem_playback::Preparation::Ready || gate.State()==eiem_playback::Preparation::Prepared)gate.Cancel();
+    // A request admitted or downgraded once must never hold its timeline again.
     const auto previous=gate.Ticket();
     const auto ticket=gate.Arm(1u,s_clothRequestGeneration,uintptr_t(ClothHostEntity()),GetTickCount64());
     if(ticket!=previous)Log("[CLOTH-PLAYBACK-START] actorSlot=%u stage=waiting generation=%llu ticket=%llu bodyHeld=1 timelineHeld=1 audioHeld=1",s_clothActorIndex,s_clothRequestGeneration,ticket);
@@ -1308,16 +1320,16 @@ static void ClothPlaybackService(bool completedBoundary) {
   const auto character=reinterpret_cast<uintptr_t>(ClothHostEntity());
   auto &gate=g_clothPlaybackGate;
   if(gate.Matches(backend,generation,character) && gate.State()==Preparation::Failed &&
-      !ClothEnhancementSetting().load() && !ClothBonePending() && !ClothBoneLeased()) {
+      !ClothEnhancementEnabled() && !ClothBonePending() && !ClothBoneLeased()) {
     gate.Cancel();return;
   }
   if(!gate.Matches(backend,generation,character)||
       (gate.State()!=Preparation::Waiting&&gate.State()!=Preparation::Prepared))return;
   const auto ticket=gate.Ticket();const auto elapsed=gate.Elapsed(GetTickCount64());
-  const bool enabled=ClothEnhancementSetting().load(std::memory_order_acquire);
+  const bool enabled=ClothEnhancementEnabled();
   bool ready=false,failed=false;const char *reason="waiting-for-owner-startup";
   if(!enabled && !ClothBonePending() && !ClothBoneLeased()) {
-    ready=true;reason="enhancement-disabled-original-restored";
+    ready=true;reason=s_clothCompatibilityIssue.load()?"native-adapter-incompatible-original-retained":"enhancement-disabled-original-restored";
   } else if(s_cloth.owner.generation==generation && s_cloth.owner.character==character && s_cloth.failed) {
     failed=true;reason=s_cloth.failureReason;
   } else if(ClothOwns(s_cloth.owner) && s_cloth.discovery.complete) {
@@ -1371,6 +1383,7 @@ static void ClothRelease(const char *reason) {
 // its original lease; stop, actor changes and physics freeze end that lease.
 static void ClothRequestPlayback(bool wanted, bool beforeSuppression = false) {
   if (s_clothRequested == wanted) return;
+  if (!wanted) s_ClothActorRequest.Get().live = {};
   s_clothRequested = wanted;
   ++s_clothRequestGeneration;
   s_clothAllowAnchorCapture = wanted && beforeSuppression && ClothOnMainThread();
@@ -1381,25 +1394,31 @@ static void ClothService(bool poseSubmitted = false, ClothBoneGuard guard = null
   if (!ClothOnMainThread()) return;
   ClothTick("native-game-frame", false);
   if (s_clothRequested) ClothBegin();
-  if (poseSubmitted) ClothTick("after-mmd-pose", true, guard, sourceFrame);
+  if (poseSubmitted) ClothTick(s_ClothActorRequest.Get().live.active() ? "after-interaction-pose" : "after-mmd-pose",
+                               true, guard, sourceFrame);
   s_clothAllowAnchorCapture = false;
 }
 
 static void ClothServiceActors() {
   if(!ClothOnMainThread())return;
   for(unsigned slot=0;slot<ClothActorCount;++slot) {
-    if(slot && !s_ClothActorRequest.values[slot])continue;
+    if(slot && !s_ClothActorRequest.TryAt(slot))continue;
     ClothActorScope scope(slot);ClothService();
     if(slot==0)ClothPrefetchPulse();
   }
 }
+static bool ClothActorBusy(unsigned slot) {
+  if(ClothActorEngaged(slot))return true;
+  const auto *bones=s_ClothActorBones.TryAt(slot);
+  if(bones)for(const auto &bone:bones->slots)if(bone.pending||bone.lease)return true;
+  const auto *shoulder=s_clothShoulderDriverActors.TryAt(slot);
+  return shoulder&&shoulder->stopping;
+}
 static bool ClothSquadRestoring() {
-  for(unsigned slot=1;slot<ClothActorCount;++slot) {
-    if(ClothActorEngaged(slot))return true;
-    const auto &bones=s_ClothActorBones.values[slot];
-    if(bones)for(const auto &bone:bones->slots)if(bone.pending||bone.lease)return true;
-    const auto &shoulder=s_clothShoulderDriverActors.values[slot];
-    if(shoulder&&shoulder->stopping)return true;
-  }
+  for(unsigned slot=1;slot<=4;++slot)if(ClothActorBusy(slot))return true;
+  return false;
+}
+static bool ClothActorsRestoring() {
+  for(unsigned slot=0;slot<ClothActorCount;++slot)if(ClothActorBusy(slot))return true;
   return false;
 }

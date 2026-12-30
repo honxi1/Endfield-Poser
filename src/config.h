@@ -13,6 +13,8 @@ void Log(const char *fmt, ...);
 // 代价是游戏内文本框/聊天里打字会误触发（插件自己面板的输入框已做屏蔽）。
 static int g_guiToggleVK = 'L';
 static bool g_guiToggleCtrl = false;    // 是否要求按住 Ctrl
+static int g_cleanViewVK = 'H';
+static bool g_cleanViewCtrl = true;
 static int g_screenshotVK = VK_F8;      // 截图
 // 冻结 / 解冻：默认 P
 static int g_freezeVK = 'P';
@@ -37,6 +39,8 @@ static bool g_showBoneParams = true;  // 核心编辑窗（选中骨参数 + IK 
 static bool g_showLibrary = false;    // 姿态库
 static bool g_showMorph = false;      // 形态键
 static bool g_showRoster = false;     // 角色列表
+// vision_driver=1：「摄像头驱动上肢」上次是开着的，进游戏自动恢复勾选（面板里可随时关）。
+static bool g_visionDriver = false;
 #if POSER_ENABLE_LAYERED_OVERLAY
 // These settings exist only in source builds with the optional backend.
 // overlay_mode：0=auto（检测到 XXMI/3DMigoto 的 d3d11.dll 时用分层窗口，否则 DComp）
@@ -398,6 +402,8 @@ static bool LoadPoserConfig() {
     else if (strcmp(key, "screenshot_key") == 0)  g_screenshotVK = ParseVK(val, VK_F8);
     else if (strcmp(key, "freeze_key") == 0)
       ParseHotkey(val, &g_freezeVK, &g_freezeCtrl, 'P', false);
+    else if (strcmp(key, "clean_view_key") == 0)
+      ParseHotkey(val, &g_cleanViewVK, &g_cleanViewCtrl, 'H', true);
     else if (strncmp(key, "mmd_", 4) == 0) {
       for (int i=0;i<4;++i)
         if (strcmp(key,k_mmdHotkeyKeys[i])==0)
@@ -410,6 +416,7 @@ static bool LoadPoserConfig() {
     else if (strcmp(key, "show_library") == 0)     g_showLibrary = (strtoul(val, nullptr, 0) != 0);
     else if (strcmp(key, "show_morph") == 0)       g_showMorph = (strtoul(val, nullptr, 0) != 0);
     else if (strcmp(key, "show_roster") == 0)      g_showRoster = (strtoul(val, nullptr, 0) != 0);
+    else if (strcmp(key, "vision_driver") == 0)    g_visionDriver = (strtoul(val, nullptr, 0) != 0);
     else if (strcmp(key, "terms_version") == 0)
       g_termsAcceptedVersion = (int)strtoul(val, nullptr, 0);
 #if POSER_ENABLE_LAYERED_OVERLAY

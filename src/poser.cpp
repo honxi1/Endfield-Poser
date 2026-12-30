@@ -8,11 +8,13 @@
 #include "core/build_features.h"
 #include "core/base.h"
 #include "core/il2cpp_api.h"
+#ifdef POSER_APPLEPIE
+#include <applepie_endfield_adapters.h>
+#endif
 #include "core/runtime_bootstrap.h"
 #include "core/runtime_shutdown.h"
 #include "core/gui_overlay.h"
 #include "core/game_hooks.h"
-#include "config.h"
 #include "game/skeleton.h"
 #include "game/accessory.h"
 #include "game/freeze.h"
@@ -33,10 +35,9 @@ static void RebuildCapturedCharacter();
 #include "editor/panel_mmd_motion_calibration.h"
 #include "editor/panel_agreement.h"
 #include "game/secondary_body_runtime.h"
-#include "game/cloth_init.h"
 #include "config.h"
+#include "game/cloth_init.h"
 #include "game/jelly_party.h"
-
 // 角色列表换编辑目标时，把该角色真正的 Entity 找回来（按 animator 反查当前小队）。
 // 布料增强要求 host 是 Beyond.Gameplay.Core.Entity；只有 Animator 时衣物准备会直接
 // 失败，而失败会把 MMD 播放时钟永久按住（表现就是"动作卡在第一帧"）。
@@ -52,6 +53,12 @@ static void *RosterFindEntityForAnimator(void *animator) {
   Log("[ROSTER] edit target is not in the current squad; cloth enhancement unavailable");
   return nullptr;
 }
+
+
+#include "game/frame_limit.h"
+#include "game/clean_view.h"
+#include "editor/panel_capture.h"
+#include "editor/panel_recording.h"
 
 // 手动刷新骨骼（面板按钮 / WebUI /api/refresh 共用）
 // 面板里的「打开日志」：弹资源管理器并选中 poser_log.txt —— 让非技术用户
@@ -73,7 +80,52 @@ static void OpenLogInExplorer() {
 
 static void RefreshCharacterBones();
 static std::atomic<bool> g_gameSideReady{false};
+static void RequestToolClose();
+static void ToolCloseMaintenance();
 
+#include "game/blender_bridge.h"
+static void DrawBlenderSquadControls() {
+  ImGui::TextWrapped("%s",poser_blender::status.c_str());
+  ImGui::TextWrapped(u8"在 Blender 选择“小队（最多 4 人）”并连接；参与成员由本面板勾选，共用时间轴与镜头。每人动作、表情与修正层独立。");
+  if(g_blenderEditing&&ImGui::Button(u8"断开 Blender 并恢复全队"))poser_blender::localCommand=3;
+  ImGui::TextWrapped(u8"导出后，在“队员与动作 → 选择动作”分别加载各角色的 .epmotion；文件已包含站位，加载时将该位置的额外偏移归零。可混合使用 VMD 与 Blender 动作。");
+  ImGui::BeginDisabled(poser_blender::loading||g_mmd.loading||g_mmd.session.active||MmdSquadBusy());
+  if(ImGui::Button(u8"加载 Blender 镜头"))poser_blender::OpenEditedMotion(true);
+  ImGui::EndDisabled();
+  if(g_mmd.editedCamera)ImGui::TextWrapped("%s",g_mmd.editedCameraFile.c_str());
+}
+static void DrawBlenderControls() {
+  ImGui::TextWrapped("%s",poser_blender::status.c_str());
+  ImGui::TextWrapped(u8"在 Blender 的 Endfield 页签连接编辑。动作和镜头分别导出、分别加载，共用下方播放控制。");
+  if(g_blenderEditing&&ImGui::Button(u8"断开 Blender 并恢复"))poser_blender::localCommand=3;
+  ImGui::BeginDisabled(poser_blender::loading||g_mmd.loading||g_mmd.session.active||MmdSquadBusy());
+  if(ImGui::Button(u8"加载 Blender 动作 / 表情"))poser_blender::OpenEditedMotion(false);
+  ImGui::SameLine();if(ImGui::Button(u8"加载 Blender 镜头"))poser_blender::OpenEditedMotion(true);
+  if(g_mmd.editedBody&&ImGui::Button(u8"移除 Blender 动作")) {
+    g_mmd.editedBody.reset();g_mmd.editedBodyFile.clear();MmdUpdateDuration();
+  }
+  ImGui::EndDisabled();
+  if(g_mmd.editedBody)ImGui::TextWrapped(u8"骨架：%s",g_mmd.editedBodyFile.c_str());
+  if(g_mmd.editedCamera)ImGui::TextWrapped(u8"镜头：%s",g_mmd.editedCameraFile.c_str());
+}
+static std::atomic<bool> g_actorRestoreRequested{false};
+// Abandoned file imports remain owned until ready; destroying an async future
+// can join its worker, so never destroy a pending one on the game callback.
+struct RetiredImports {
+  std::vector<std::future<MmdLoadResult>> motion;
+  std::vector<std::future<MmdFaceLibraryResult>> face;
+};
+static RetiredImports &g_retiredImports=*new RetiredImports;
+static void CollectRetiredImports() {
+  auto collect=[](auto &futures) {
+    futures.erase(std::remove_if(futures.begin(),futures.end(),[](auto &future) {
+      return !future.valid()||future.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+    }),futures.end());
+  };
+  collect(g_retiredImports.motion);collect(g_retiredImports.face);
+}
+
+#include "game/pose_service.h"
 #include "core/web_server.h"
 
 // ---- Applepie 插件协议（与 {EIEM}/src/applepie_mgr.h 一致）----
@@ -84,6 +136,7 @@ static std::atomic<bool> g_gameSideReady{false};
   #define APPLEPIE_PLUGIN_EXPORT extern "C" __declspec(dllimport)
 #endif
 
+#ifndef POSER_APPLEPIE
 struct AP_PluginInfo {
   int apiVersion;
   const char *id;
@@ -104,44 +157,70 @@ static AP_PluginInfo g_info = {
     "plugin\\poser_config.txt", true};
 
 APPLEPIE_PLUGIN_EXPORT AP_PluginInfo *AP_GetPluginInfo() { return &g_info; }
+#endif
+#ifndef POSER_DESKTOP_ONLY
+// Optional camera bridge. The VR module discovers these exports dynamically;
+// the ordinary experimental build does not load any VR runtime by itself.
+APPLEPIE_PLUGIN_EXPORT uint32_t EP_VR_GetBridgeVersion() { return 1; }
+APPLEPIE_PLUGIN_EXPORT uint64_t EP_VR_GetRecenterRequestV1() {
+  return mmd_camera::vrRecenterRequest.load();
+}
+APPLEPIE_PLUGIN_EXPORT void EP_VR_SetSessionActiveV1(bool active) {
+  if(active && !RuntimeClosing() && g_editorEnabled.load() && g_gameSideReady.load())
+    mmd_camera::vrSession.heartbeat(GetTickCount64());
+  else mmd_camera::vrSession.stop();
+}
+APPLEPIE_PLUGIN_EXPORT bool EP_VR_PrepareCameraV1(void *camera,int32_t unityFrame) {
+  if(!g_editorEnabled.load() || !g_gameSideReady.load())return false;
+  return mmd_camera::PrepareVrCamera(camera,unityFrame);
+}
+#endif
 static std::mutex g_pluginLifecycleMutex;
-static bool g_pluginEnabled = true;
+#ifdef POSER_APPLEPIE
+static std::atomic<bool> g_pluginEnabled{false};
+#else
+static std::atomic<bool> g_pluginEnabled{true};
+#endif
 static bool g_pluginInitialized = false;
+#ifndef POSER_APPLEPIE
 APPLEPIE_PLUGIN_EXPORT bool AP_PluginEnable() {
   std::lock_guard<std::mutex> lock(g_pluginLifecycleMutex);
-  if (RuntimeClosing()) return false;
-  g_pluginEnabled = true;
-  g_editorEnabled.store(true);
+  if (RuntimeClosing() || poser_close::Closing()) return false;
+  g_pluginEnabled = true;g_editorEnabled.store(true);
+  // Match APH re-enable. Imports stay cancelled until the editor is live again.
+  s_mmdClosing.store(false);
+  poser_blender::closing.store(false);
   if (g_pluginInitialized) StartGuiThread();
   return true;
 }
 APPLEPIE_PLUGIN_EXPORT bool AP_PluginDisable() {
   std::lock_guard<std::mutex> lock(g_pluginLifecycleMutex);
-  g_pluginEnabled = false;
-  g_editorEnabled.store(false);
+  g_pluginEnabled = false;g_editorEnabled.store(false);
   if (g_pluginInitialized) StopGuiThread();
   return true;
 }
 APPLEPIE_PLUGIN_EXPORT bool AP_ReloadConfig() {
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
-  bool ok = LoadPoserConfig();
-  g_ikFeatureEnabled = g_ikEnabled;
-  return ok;
+  if(poser_close::Closing())return false;
+  const bool ok=LoadPoserConfig();g_ikFeatureEnabled=g_ikEnabled;return ok;
 }
 APPLEPIE_PLUGIN_EXPORT int AP_GetHotkeys(AP_HotkeyInfo *out, int max) {
+  if(poser_close::Closing())return 0;
   // 向管理器声明的热键：管理器面板会列出它们，并按其 configKey 写回 poser_config.txt
   // （改完由管理器调用 AP_ReloadConfig 生效）。
   // 截图热键不声明：插件内没有实现（截图走 tools/screenshot.ps1），
   // 免得管理器里出现一个按了没反应的键；实现好了再加回来。
-  const int n = 6;
+  const int n = 7;
   if (max < n) return n;
   out[0] = {"Toggle Poser GUI", "gui_toggle_key", g_guiToggleVK};
   out[1] = {"Freeze / Unfreeze", "freeze_key", g_freezeVK};
   const char *labels[] = {"MMD Play", "MMD Pause", "MMD Stop", "MMD Reset"};
   for(int i=0;i<4;++i) out[2+i]={labels[i],k_mmdHotkeyKeys[i],g_mmdHotkeyVK[i]};
+  out[6]={"Hide / Restore Game UI","clean_view_key",g_cleanViewVK};
   return n;
 }
 APPLEPIE_PLUGIN_EXPORT void AP_SetLanguage(const char *) {}
+#endif
 
 // ---- 光标状态：只读游戏状态（游戏自带 Alt 呼出光标），不再强行改写 ----
 
@@ -169,19 +248,34 @@ static bool CursorVisible() {
 
 // ---- 每帧更新（阶段 2+：冻结维持、骨骼列表维护、IK 写回、相机）----
 static void PrepareCharacterHandoff(void *nextEntity) {
+  if(poser_close::Closing())return;
+  // A selection can precede its Animator capture. The first handoff already
+  // saved and released this actor; do not retire the cleared cache twice.
+  if (g_charAnimator && g_curCharKey.empty() && s_humanBoneCount == 0) return;
   // Called before replacing any current actor handle, including delayed
   // captures. Save cached values; never query the outgoing skeleton for them.
   void *oldAnimator = g_charAnimator;
   bool oldAlive = CharAnimatorAlive();
+  interaction_pose_service::ReleaseNow("actor_changed");
+  IkSaveActorState();
+  if(first_person::settings.enabled) {
+    if(!first_person::settings.pinTarget) {first_person::settings.pinTarget=true;first_person::RequestTarget();}
+    first_person::TickBinding();
+  }
+  MmdRememberEditorFace();
+  const bool retainedRig=external_hands::OnCharacterChanging();
+  const bool retainedDance=oldAlive&&MmdRetainForEditorChange();
   MmdCharacterChanging(nextEntity);
   SaveCharStateOnSwitch();
-  if (g_preserveGripOnHandoff && g_frozen) {
+  if (retainedDance||retainedRig) {
+    g_frozen=false;
+  } else if (g_preserveGripOnHandoff && g_frozen) {
     // The old actor remains posed through its retained writer grip. Physics and
     // facial automation return to the game before their per-target caches move.
     if (g_freezeAccessories && oldAlive) SetAllPhysicsEnabled(true);
     g_frozen = false;
   } else UnfreezeCharacter();
-  if (!g_preserveGripOnHandoff) ReleaseGripFor(oldAnimator);
+  if (!g_preserveGripOnHandoff&&!retainedDance&&!retainedRig) ReleaseGripFor(oldAnimator);
   ResetFreezeWriters();
   ResetSMCState(oldAlive);
   g_curCharKey.clear();
@@ -197,11 +291,13 @@ static void PrepareCharacterHandoff(void *nextEntity) {
 }
 static void RebuildCapturedCharacter() {
   if (CharacterSwitchInProgress() || g_captureEntity != g_mainCharEntity) return;
+  interaction_pose_service::ReleaseNow("actor_changed");
   const bool changed = g_charChanged;
+  g_curCharKey=CurrentCharKey();
+  MmdSelectActor();
   g_charChanged = false;
   s_restCaptured = false;
-  g_mmd.profileRevision = -1;
-  g_mmd.profileAnimator = nullptr;
+  if(!s_mmdEditorContext) {g_mmd.profileRevision = -1;g_mmd.profileAnimator = nullptr;}
   SelectTransform(nullptr, nullptr);
   RebuildAllBones();
   RebuildHumanBones();
@@ -213,8 +309,10 @@ static void RebuildCapturedCharacter() {
     IkOnCharacterChanged();
     if (changed)
       RestoreCharStateOnSwitch();
-    g_mmd.status = u8"角色骨架已就绪，可校准或播放已导入的动作";
-    g_mmd.calibrationStatus = u8"当前角色待校准；播放时自动读取原生 Avatar 骨架";
+    external_hands::OnRigRebuilt();
+    MmdRestoreEditorFace();
+    if(!g_mmd.session.active)g_mmd.status = u8"角色骨架已就绪，可校准或播放已导入的动作";
+    if(!g_mmd.profile.valid())g_mmd.calibrationStatus = u8"当前角色待校准；播放时优先读取该角色保存的校准";
   }
 }
 static void UpdateOverlayCursor() {
@@ -225,8 +323,6 @@ static void UpdateOverlayCursor() {
     {
       int lockNow = CursorLockState();
       bool visNow = CursorVisible();
-      g_cursorFreeNow = (lockNow == 0); // 0 = CursorLockMode.None
-      (void)visNow;
       // 系统光标被游戏隐藏时补一个软光标（Windows 的显示计数按线程算，指针压在
       // 游戏窗口上时可能画不出来）；游戏自己显示了就不重复画。
       bool osShown = false;
@@ -236,21 +332,68 @@ static void UpdateOverlayCursor() {
         osShown = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0;
       } __except (1) {
       }
+      // Confined keeps a visible cursor inside the client area but still
+      // allows precise pointing. Locked (1) stays with the game.
+      g_cursorFreeNow = lockNow == 0 || (lockNow == 2 && (visNow || osShown));
       ImGui::GetIO().MouseDrawCursor = g_cursorFreeNow && !osShown;
     }
 }
+static void PublishFirstPersonContext() {
+  first_person::Context context;
+  context.blocked=g_blenderEditing||g_mmd.preview;
+  auto target=[](void *actor,const std::vector<AllBone> &bones,const mmd::RetargetProfile &profile,
+      const std::shared_ptr<GripReferences> &refs) {
+    first_person::PlaybackTarget out;out.actor=actor;out.references=refs;
+    int index=profile.roles[Head];
+    if(index>=0&&index<int(bones.size())) {
+      out.head=bones[index].transform;out.oriented=first_person::HeadBasis(profile,out.headToView);
+    } else if(actor==g_charAnimator) {
+      for(int n=0;n<s_humanBoneCount;++n)if(s_humanBones[n].humanBone==Head){out.head=s_humanBones[n].transform;break;}
+    }
+    return out;
+  };
+  if(g_squad.active) {
+    context.playback=context.squad=true;context.owner=g_squad.cameraOwner;context.session=g_squad.cameraSession;
+    for(int i=0;i<4;++i)if(g_squad.actors[i]) {
+      const auto &a=*g_squad.actors[i];context.targets[i]=target(a.member.animator,a.bones,a.profile,a.saved.references);
+    }
+  } else if(!context.blocked) {
+    const auto settings=first_person::Snapshot();
+    auto &player=settings.target?MmdPlayerForActor(settings.target->actor):g_mmd;
+    const auto &session=player.session;
+    if(session.active) {
+      const auto &bones=session.animator==g_charAnimator?s_allBones:
+          (player.context?player.context->bones:s_allBones);
+      context.playback=true;context.owner=session.animator;context.session=session.cameraSession;
+      context.targets[0]=target(session.animator,bones,player.profile,session.references);
+    }
+  }
+  first_person::PublishContext(context);
+}
 static void GameFrameTickBody() {
-  if (!poser_agreement::Allowed() || !g_gameSideReady.load()) {
+  static std::atomic<uintptr_t> lastException{0};
+  if(poser_close::Closing())return;
+  // Restore the head before sampling a first-person skeleton.
+  if(first_person::headHolding.load()&&(!ClothOnMainThread()||!mmd_camera::RestoreFirstHead(false)))return;
+  MmdVisibilityDrain();
+  if (!poser_agreement::Allowed()||!g_gameSideReady.load()) {
     TakeHotkeyFreeze();
     InterlockedExchange(&g_mmdHotkeyRequests, 0);
     return;
   }
   __try {
     if (CharacterSwitchInProgress()) return;
+    PruneCharStates();
     ConsumeCapturedCharacter();
     RosterService();
     if (g_charChanged)
       RebuildCapturedCharacter();
+    if(poser_recording::busy) {
+      const bool freeze=TakeHotkeyFreeze();const LONG keys=InterlockedExchange(&g_mmdHotkeyRequests,0);
+      if(freeze||keys)poser_recording::Cancel();
+      MaintainFreeze();
+      return;
+    }
     // 角色捕获自愈：SetMainCharacter hook 漏触发/时机错过时，
     // 周期性从 PlayerController 补捞当前角色（每 250ms 一次）。
     // 骨骼数为 0 也要补捞：角色切换/场景变化后 g_charAnimator 可能残留
@@ -274,7 +417,7 @@ static void GameFrameTickBody() {
           // 关键：**先解冻**。否则冻结时关掉的 Animator/IK/物理不会被还原，
           // 游戏侧的角色会一直僵在原地（而插件又已经抓不到它，无法自救）。
           PrepareCharacterHandoff();
-          g_editSelection.clearOverride(); // Other live roster actors keep their own grips.
+          ReleaseAllGrips(); // 死实例的冻结 grip 也一起清掉，避免每帧去写死对象
           g_charAnimator = nullptr;
           g_mainCharEntity = nullptr;
           g_charAnimComp = nullptr;
@@ -306,7 +449,7 @@ static void GameFrameTickBody() {
     // 游戏/XXMI 的同键轮询抢掉锁存位（"有时有用有时没用"的根因）。
     if (TakeHotkeyFreeze()) {
       Log("[CTRL] freeze hotkey -> toggle freeze");
-      if (MmdOwnsPose() || g_mmd.session.active || g_mmd.preview) { MmdStop(); UnfreezeCharacter(); RestoreBlendShapes(); return; }
+      if (MmdOwnsCurrentActor() || g_mmd.preview) { MmdStop(); UnfreezeCharacter(); RestoreBlendShapes(); return; }
       if (g_frozen) {
         UnfreezeCharacter();
         RestoreBlendShapes();
@@ -316,6 +459,7 @@ static void GameFrameTickBody() {
     }
     // 冻结态维持：每帧强制关闭 Animator/动画组件/IK 组件（游戏会重新启用）
     MaintainFreeze();
+    external_hands::Tick(); // 外部手部姿态（实验）：摄像头端发来的手指数据在这里写回
     LONG mmdKeys = InterlockedExchange(&g_mmdHotkeyRequests, 0);
     if(mmdKeys)Log("[INPUT] MMD hotkey mask=%ld target=%s preview=%d",mmdKeys,
       g_mmdSquadBridge.hotkeyTarget&&g_mmdSquadBridge.hotkeyTarget()?"squad":"single",g_mmd.preview);
@@ -323,11 +467,17 @@ static void GameFrameTickBody() {
     else if (mmdKeys & (1 << 3)) MmdPlaybackCommand(3);
     else if (mmdKeys & (1 << 1)) MmdPlaybackCommand(1);
     else if (mmdKeys & 1) MmdPlaybackCommand(0);
+    poser_blender::Service();
+    // Advance a live local body at the same point as single playback, after
+    // actor handoff, manual unfreeze, writer suppression and playback hotkeys.
+    // Stay outside retained MMD contexts, which may refer to an older rig.
+    if(interaction_pose_service::s_binding.local)
+      interaction_pose_service::Tick(g_pluginEnabled && !poser_close::Closing());
     MmdTick();
     poser_jelly::Tick();
-  } __except (1) {
-    Log("[POSER] GameFrameTick SEH exception caught");
-  }
+    first_person::TickBinding();
+    PublishFirstPersonContext();
+  } __except (LogNativeException("GameFrameTick", GetExceptionInformation(), lastException)) {}
 }
 
 // 手动刷新：重跑角色骨骼/从骨/形态键重建链（某些场景无法切换角色时用）
@@ -340,227 +490,46 @@ static void RefreshCharacterBones() {
 }
 
 // ---- 主面板：控制（冻结）+ 姿态编辑（Task 3.1）----
-// 第一人称时不再绘制骨骼/控制器叠加层：镜头里只留画面本身。
-static bool FirstPersonView() { return first_person::desired.load(); }
+static bool FirstPersonView() {return first_person::active.load()||first_person::desired.load();}
+#include "editor/panel_workspace.h"
+#include "adapter_endfield/interaction_overlay.h"
+#include "adapter_endfield/vr_pose_service.h"
+#include "adapter_endfield/desktop_pose_service.h"
 
 static void DrawPoserGuiBody() {
+  const bool grabMode=interaction_overlay::Ready();
   ImGuizmo::BeginFrame(); // ImGuizmo 每帧初始化（draw list / 内部窗口），否则轮盘不绘制
   __try {
-    if (!FirstPersonView()) DrawSkeletonOverlay();
+    const bool localGrab=grabMode && interaction_pose_service::LocalActor();
+    const auto *frame=localGrab?interaction_pose_service::CurrentView():nullptr;
+    const bool hideForContact=interaction_pose_service::EngineActive() &&
+        (interaction_overlay::grip.index>=0 || ImGui::IsMouseDown(0));
+    const bool rigCamera=!first_person::active.load() && (!localGrab || frame) &&
+                         DrawSkeletonOverlay(!grabMode,frame,interaction_pose_service::ShowSkeleton() && !hideForContact);
+    if(grabMode)interaction_overlay::Draw(rigCamera,frame);
   } __except (1) {
     Log("[POSER] DrawSkeletonOverlay exception code=0x%X", GetExceptionCode());
   }
   __try {
-    if (!FirstPersonView()) HandleRigClick();
+    if(!grabMode && !first_person::active.load())HandleRigClick();
   } __except (1) {
     Log("[POSER] HandleRigClick exception code=0x%X", GetExceptionCode());
   }
   __try {
-    if (!FirstPersonView() && !MmdOwnsPose()) IkSolveAll();        // 冻结态解算四肢 IK（启用中的控制器）
-    if (!FirstPersonView() && !MmdOwnsPose()) DrawIkControllers(); // 目标点渲染 + 选中 + 命中标记
+    if (!grabMode && !FirstPersonView() && !MmdOwnsCurrentActor() && !interaction_pose_service::LocalActor()) {
+      IkSolveAll();
+      DrawIkControllers();
+    }
   } __except (1) {
     Log("[POSER] IK controllers exception code=0x%X", GetExceptionCode());
   }
-  poser_ui::NextPanel("Endfield Poser", {10, 10}, {}, {340, 100}, g_resetPanelLayoutFrames > 0);
-  if (ImGui::Begin("Endfield Poser", nullptr,
-                   ImGuiWindowFlags_NoCollapse |
-                       ImGuiWindowFlags_AlwaysAutoResize |
-                       (g_pinPanels ? ImGuiWindowFlags_NoMove : 0))) {
-    ImGui::Text("v%s", POSER_VERSION);
-    ImGui::SameLine();
-    if (ImGui::SmallButton(u8"用户协议")) g_showUserAgreement = true;
-    // 当前实际生效的热键（配置可能是老版本留下的值，别让用户以为"默认就是 L/P"）
-    {
-      char hk1[48] = {}, hk2[48] = {};
-      HotkeyDisplay(g_guiToggleVK, g_guiToggleCtrl, hk1, sizeof(hk1));
-      HotkeyDisplay(g_freezeVK, g_freezeCtrl, hk2, sizeof(hk2));
-      ImGui::TextDisabled("\u547c\u51fa %s   \u51bb\u7ed3 %s", hk1, hk2);
-      ImGui::SameLine();
-      if (ImGui::SmallButton(u8"\u6253\u5f00\u65e5\u5fd7"))
-        OpenLogInExplorer();
-      if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(u8"\u5f39\u51fa\u8d44\u6e90\u7ba1\u7406\u5668\u5e76\u9009\u4e2d"
-                          u8" plugin\\poser_log.txt\uff08\u53d1\u7ed9\u4f5c\u8005\u5c31"
-                          u8"\u62d6\u8fd9\u4e2a\u6587\u4ef6\uff09");
-    }
-    // 只在真的装了 XXMI/3DMigoto 时才提示撞键，避免没装的用户被无谓打扰
-    if (g_hotkeyConflict && g_xxmiDetected)
-      ImGui::TextDisabled("\u26a0 %s", g_hotkeyConflictMsg);
-    if (ImGui::CollapsingHeader(u8"快捷键设置")) {
-      DrawHotkeySetting(u8"\u547c\u51fa / \u9690\u85cf\u9762\u677f",
-                        "gui_toggle_key", &g_guiToggleVK, &g_guiToggleCtrl, 1);
-      DrawHotkeySetting(u8"\u51bb\u7ed3 / \u89e3\u51bb", "freeze_key",
-                        &g_freezeVK, &g_freezeCtrl, 2);
-      const char *mmdLabels[] = {u8"MMD 播放", u8"MMD 暂停", u8"MMD 停止并恢复", u8"MMD 重置到首帧"};
-      for (int i=0;i<4;++i)
-        DrawHotkeySetting(mmdLabels[i],k_mmdHotkeyKeys[i],&g_mmdHotkeyVK[i],&g_mmdHotkeyCtrl[i],3+i);
-      if (g_hotkeyRiskyMsg[0])
-        ImGui::TextDisabled("\u26a0 %s", g_hotkeyRiskyMsg);
-      ImGui::TextDisabled(u8"\u70b9\u201c\u6539\u952e\u201d\u540e\u6309\u4e0b"
-                          u8"\u4f60\u60f3\u7528\u7684\u7ec4\u5408\uff08\u81ea\u52a8"
-                          u8"\u5199\u56de poser_config.txt\uff09");
-    }
-    ImGui::Checkbox(u8"锁定窗口", &g_pinPanels);
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(u8"\u9501\u5b9a\u9762\u677f\u4f4d\u7f6e\uff1a\u62d6\u706b\u67f4\u4eba\u65f6\u7a97\u53e3\u4e0d\u8ddf\u7740\u52a8\uff1b\u53d6\u6d88\u540e\u53ef\u62d6\u6807\u9898\u79fb\u52a8");
-    ImGui::SameLine();
-    if (ImGui::SmallButton(u8"重排窗口")) {
-      g_pinPanels = false;
-      g_resetPanelLayoutFrames = 2;
-    }
-    ImGui::TextDisabled(u8"按住 Alt 操作面板；拖动标题栏调整布局");
-    poser_ui::DrawDisplaySettings();
-    ImGui::Separator();
-    ImGui::TextDisabled(g_charAnimator?u8"当前角色已就绪":u8"等待进入角色场景");
-    ImGui::Checkbox(u8"\u663e\u793a\u9aa8\u9abc", &g_showBones);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s",
-        g_selectedName[0] ? g_selectedName : u8"\u672a\u9009\u4e2d");
-    ImGui::Checkbox(u8"\u5168\u91cf\u9aa8\u9abc(\u5fae\u8c03)", &g_fullBones);
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(u8"\u9ed8\u8ba4\u53ea\u663e\u793a\u4e3b\u8981\u9aa8\u9abc\uff1b\u52fe\u9009\u540e\u53e0\u52a0\u5c42\u5c55\u793a/\u53ef\u62fe\u53d6\u6240\u6709\u9aa8\u9abc\uff08\u542b\u624b\u6307\u7b49\uff09\uff0c\u7528\u4e8e\u7cbe\u7ec6\u5fae\u8c03\u3002");
-    if (ImGui::Checkbox(u8"IK \u63a7\u5236\u5668\uff08\u5b9e\u9a8c\u6027\uff09",
-                        &g_ikFeatureEnabled)) {
-      g_ikEnabled = g_ikFeatureEnabled;
-      SaveConfigValue("ik_enabled", g_ikFeatureEnabled ? "1" : "0");
-      Log("[IK] feature %s (toggled from the panel)", g_ikFeatureEnabled ? "ON" : "OFF");
-    }
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(u8"\u5b9e\u9a8c\u6027\uff1a\u53ef\u4ee5\u9009\u4e2d / \u62d6\u52a8"
-                        u8"\u624b\u67c4\uff1b\u9aa8\u9abc\u8ddf\u968f\u5c1a\u672a\u5b8c\u6210");
-
-    // ---- 第一人称视角（借用游戏相机；MMD 镜头优先）----
-    if (ImGui::Checkbox(u8"第一人称视角", &first_person::settings.enabled)) {
-      first_person::Publish();
-      Log("[FP] first-person %s", first_person::settings.enabled ? "ON" : "OFF");
-    }
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(u8"把相机放到当前角色头部：鼠标环视、WASD 移动仍由游戏自己控制。\n"
-                        u8"MMD 镜头播放时自动让位；关闭即还原原相机。");
-    if (first_person::settings.enabled) {
-      ImGui::Indent();
-      if (ImGui::Checkbox(u8"隐藏头部（缩小 head 骨骼）", &first_person::settings.hideHead))
-        first_person::Publish();
-      if (ImGui::SliderFloat3(u8"眼睛偏移（右/上/前）", &first_person::settings.offset.x,
-                              -0.6f, 0.6f, "%.3f"))
-        first_person::Publish();
-      if (ImGui::SliderFloat(u8"俯仰修正", &first_person::settings.pitch, -45.f, 45.f, "%.1f deg"))
-        first_person::Publish();
-      if (ImGui::SmallButton(u8"复位视角")) {
-        first_person::settings.offset = first_person::kDefaultOffset;
-        first_person::settings.pitch = 0.f;
-        first_person::Publish();
-      }
-      ImGui::TextDisabled("%s", mmd_camera::status.load());
-      ImGui::Unindent();
-    }
-    poser_jelly::Draw();
-    // ---- 窗口开关集中在这里 ----
-    // 勾上就出现对应窗口；窗口右上角的 × 也能关（两者是同一个状态）。
-    if (ImGui::CollapsingHeader(u8"\u7a97\u53e3")) {
-      ImGui::Checkbox(u8"\u9aa8\u9abc\u53c2\u6570", &g_showBoneParams);
-      if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(u8"\u9009\u4e2d\u9aa8\u7684\u65cb\u8f6c/\u4f4d\u7f6e\u53c2\u6570"
-                          u8"\uff08\u6ed1\u6761\u3001\u6570\u503c\u3001\u590d\u4f4d\u3001"
-                          u8"\u9501\u5b9a\uff09");
-      ImGui::SameLine();
-      ImGui::Checkbox(u8"\u59ff\u6001\u5e93", &g_showLibrary);
-      if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(u8"\u59ff\u6001\u9884\u8bbe\u7684\u4fdd\u5b58 / \u8f7d\u5165 / "
-                          u8"\u5220\u9664");
-      ImGui::SameLine();
-      ImGui::Checkbox(u8"\u5f62\u6001\u952e", &g_showMorph);
-      if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(u8"\u9762\u90e8 BlendShape + \u6e38\u620f\u539f\u751f SMC "
-                          u8"\u8868\u60c5\u6ed1\u6761");
-      ImGui::Checkbox(u8"\u89d2\u8272\u5217\u8868", &g_showRoster);
-      if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(u8"\u573a\u4e0a\u89d2\u8272\u5217\u8868\uff0c\u70b9\u300c"
-                          u8"\u7f16\u8f91\u300d\u5207\u6362\u8981\u6446\u7684\u89d2\u8272");
-    }
-    if (g_fullBones && s_allBones.empty())
-      RebuildAllBones();
-    if (!g_fullBones && FindTransformIndex(g_selectedTransform) < 0)
-      SelectTransform(nullptr, nullptr);
-    ImGui::Separator();
-    ImGui::Checkbox(u8"MMD 播放器", &g_mmd.show);
-    ImGui::Checkbox(u8"MMD 多人播放器", &g_squad.show);
-    if (ImGui::Button(g_frozen ? u8"解冻角色" : u8"冻结角色")) {
-      bool wasPlaying = MmdOwnsPose();
-      if (wasPlaying) MmdStop();
-      Log("[GUI] Freeze button clicked (frozen=%d animator=%p bones=%d)",
-          (int)g_frozen, g_charAnimator, s_humanBoneCount);
-      if (g_frozen || wasPlaying) {
-        UnfreezeCharacter();
-        RestoreBlendShapes();     // 形态键恢复冻结前原始值
-      } else {
-        FreezeCharacter();
-      }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(u8"\u5237\u65b0\u9aa8\u9abc")) // 刷新骨骼
-      RefreshCharacterBones();
-    ImGui::BeginDisabled(MmdOwnsPose());
-    if (ImGui::Button(u8"\u5168\u90e8\u91cd\u7f6e")) // 所有骨回到冻结瞬间
-      PoseOpResetToFreeze();
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(u8"\u6240\u6709\u9aa8\uff08\u542b\u4ece\u9aa8\uff09\u56de\u5230\u51bb\u7ed3\u77ac\u95f4\u59ff\u6001\uff0c\u76f8\u5f53\u4e8e\u64a4\u9500\u5168\u90e8\u624b\u52a8\u6446\u59ff");
-    bool accPrev = g_freezeAccessories;
-    ImGui::Checkbox(u8"\u51bb\u7ed3\u98d8\u5e26/\u88d9\u5b50/\u5934\u53d1",
-                    &g_freezeAccessories);
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(u8"\u9ed8\u8ba4\u5173\uff1a\u51bb\u7ed3\u65f6\u98d8\u5e26/\u88d9\u5b50/\u5934\u53d1\u8ddf\u7740\u4e00\u8d77\u51bb\u4f4f\uff1b\u53d6\u6d88\u52fe\u9009\u5219\u4ece\u9aa8\u4fdd\u6301\u5b9e\u65f6\u6f14\u7b97");
-    if (g_frozen && accPrev != g_freezeAccessories) {
-      if (g_freezeAccessories) {
-        if (s_accessoryChains.empty())
-          RebuildAccessories();
-        SetAllPhysicsEnabled(false);
-      } else {
-        SetAllPhysicsEnabled(true);
-      }
-    }
-    ImGui::EndDisabled();
-    // 快捷键一览（默认展开，可折叠）
-    ImGui::Separator();
-    if (ImGui::CollapsingHeader(u8"\u5feb\u6377\u952e",
-                                ImGuiTreeNodeFlags_DefaultOpen)) {
-      char vkbuf[48];
-      HotkeyDisplay(g_guiToggleVK, g_guiToggleCtrl, vkbuf, sizeof(vkbuf));
-      ImGui::Text(u8"\u9762\u677f\u663e\u793a/\u9690\u85cf\uff1a%s",
-                  vkbuf);
-      char fbuf[48];
-      HotkeyDisplay(g_freezeVK, g_freezeCtrl, fbuf, sizeof(fbuf));
-      ImGui::Text(u8"\u51bb\u7ed3 / \u89e3\u51bb\uff1a%s",
-                  fbuf);
-      DrawMmdHotkeyHints();
-      ImGui::Text(u8"\u9762\u677f\u4ea4\u4e92\uff1a\u6309\u4f4f Alt\uff08\u6216\u6e38\u620f\u653e\u5f00\u5149\u6807\u65f6\u76f4\u63a5\u70b9\uff09");
-    }
-    // 窗口开关变了就写回配置（点窗口右上角的 × 也会走到这里）
-    {
-      static bool s_savedWin[4] = {true, false, false, false};
-      if (s_savedWin[0] != g_showBoneParams) {
-        s_savedWin[0] = g_showBoneParams;
-        SaveConfigValue("show_bone_params", g_showBoneParams ? "1" : "0");
-      }
-      if (s_savedWin[1] != g_showLibrary) {
-        s_savedWin[1] = g_showLibrary;
-        SaveConfigValue("show_library", g_showLibrary ? "1" : "0");
-      }
-      if (s_savedWin[2] != g_showMorph) {
-        s_savedWin[2] = g_showMorph;
-        SaveConfigValue("show_morph", g_showMorph ? "1" : "0");
-      }
-      if (s_savedWin[3] != g_showRoster) {
-        s_savedWin[3] = g_showRoster;
-        SaveConfigValue("show_roster", g_showRoster ? "1" : "0");
-      }
-    }
-    if(ImGui::CollapsingHeader(u8"诊断信息")) {
-      ImGui::Text("Animator=%p  Bones=%d",g_charAnimator,s_humanBoneCount);
-      ImGui::TextWrapped("Overlay: %s",g_overlayStatus);
-    }
+  if (DrawPoserWorkspace()) {
+    RequestToolClose();
+    return;
   }
-  ImGui::End();
+  if (g_fullBones && s_allBones.empty()) RebuildAllBones();
+  if (!g_fullBones && FindTransformIndex(g_selectedTransform) < 0)
+    SelectTransform(nullptr, nullptr);
 
   // 旋转盘：全屏无交互窗口内绘制，避免被小窗口裁剪
   {
@@ -574,13 +543,13 @@ static void DrawPoserGuiBody() {
                          ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoInputs)) {
       __try {
-        if (!FirstPersonView() && !MmdOwnsPose()) DrawBoneRotationGizmo();
+        if (!grabMode && !FirstPersonView() && !MmdOwnsCurrentActor()) DrawBoneRotationGizmo();
       } __except (1) {
         Log("[POSER] DrawBoneRotationGizmo exception code=0x%X",
             GetExceptionCode());
       }
       __try {
-        if (!FirstPersonView() && !MmdOwnsPose()) DrawIkGizmo(); // 控制器目标点的平移手柄
+        if (!grabMode && !FirstPersonView() && !MmdOwnsCurrentActor()) DrawIkGizmo(); // 控制器目标点的平移手柄
       } __except (1) {
         Log("[POSER] DrawIkGizmo exception code=0x%X", GetExceptionCode());
       }
@@ -589,48 +558,68 @@ static void DrawPoserGuiBody() {
     ImGui::PopStyleVar();
   }
 
-  // 姿态预设库（独立窗口；由主面板「窗口」组开关控制）
   if (g_showLibrary) {
-    poser_ui::NextPanel(u8"姿态库", {340, 500}, {}, {340, 120}, g_resetPanelLayoutFrames > 0);
-    if (ImGui::Begin(u8"\u59ff\u6001\u5e93", &g_showLibrary,
-                     ImGuiWindowFlags_NoCollapse |
-                         ImGuiWindowFlags_AlwaysAutoResize |
-                         0)) {
+    poser_ui::NextPanel(u8"姿态库", {445, 430}, {}, {340, 120}, g_resetPanelLayoutFrames > 0);
+    if (ImGui::Begin(u8"姿态库", &g_showLibrary, ImGuiWindowFlags_NoCollapse |
+                    ImGuiWindowFlags_AlwaysAutoResize | (g_pinPanels ? ImGuiWindowFlags_NoMove : 0)))
       DrawLibraryPanel();
-    }
     ImGui::End();
   }
 
-  // 形态键面板（面部 BlendShape；由主面板「窗口」组开关控制）
   if (g_showMorph) {
-    // 形态键面板内部用 BeginChild(size=(0,0)) 填满可用空间，和 AlwaysAutoResize 冲突
-    // （子区域会塌成 0 → 内容看不见），所以这里保持固定初始尺寸、允许手动调整。
-    poser_ui::NextPanel(u8"表情###\u5f62\u6001\u952e", {680, 10}, {360, 320}, {300, 240}, g_resetPanelLayoutFrames > 0);
-    if (ImGui::Begin(u8"\u5f62\u6001\u952e", &g_showMorph,
-                     ImGuiWindowFlags_NoCollapse)) {
+    constexpr auto title = u8"表情###形态键";
+    poser_ui::NextPanel(title, {810, 10}, {360, 520}, {300, 240}, g_resetPanelLayoutFrames > 0);
+    if (ImGui::Begin(title, &g_showMorph, ImGuiWindowFlags_NoCollapse |
+                    (g_pinPanels ? ImGuiWindowFlags_NoMove : 0)))
       DrawMorphPanel();
-    }
     ImGui::End();
   }
 
-  // 骨骼层级面板（Blender 风格：树 + 搜索 + 选中骨参数）
-  ImGui::BeginDisabled(MmdOwnsPose());
-  DrawBoneTreePanel();
-  ImGui::EndDisabled();
+  DrawBoneTreePanel(MmdOwnsCurrentActor(), MmdOwnsPose());
   DrawMmdPanel();
   DrawRosterPanel();
   DrawMmdSquadPanel();
+  DrawMmdMotionIssuesPanel();
   DrawMmdMotionCalibrationPanel();
   if (g_resetPanelLayoutFrames > 0) --g_resetPanelLayoutFrames;
 }
 
 void GameFrameTick() { std::lock_guard<std::recursive_mutex> lock(g_poseMutex); GameFrameTickBody(); }
-void DrawPoserGui() {
+static void DrawPoserGuiOnGameThread() {
+  if(!g_editorEnabled.load())return;
+  if(g_desktopHudUntil.load()>GetTickCount64() && !poser_close::Closing() &&
+     poser_agreement::Allowed() && !poser_recording::busy) {
+    std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+    desktop_pose_service::Draw();
+  }
+  if(companion::captionUntil.load()>GetTickCount64() && !poser_close::Closing() &&
+      poser_agreement::Allowed() && !poser_recording::busy && interaction_overlay::Focused()) {
+    std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+    if(interaction_pose_service::LocalActor())
+      companion::Caption(*interaction_pose_service::s_binding.local->mind);
+  }
   if(!g_overlayPanelsDraw) {
-    g_inputHoverGizmo=false;g_inputDragging=false;TakeLeftClick();
+    g_inputHoverGizmo=false;g_inputDragging=false;
+    std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+    if(!g_overlayHandlesOnly || poser_close::Closing() || !poser_agreement::Allowed() ||
+        poser_recording::busy || !interaction_overlay::Ready() ||
+        !interaction_overlay::Focused() || !interaction_overlay::AltHeld()) {
+      TakeLeftClick();
+      return;
+    }
+    RuntimeThreadScope runtime;
+    if (!runtime.ready) return;
+    UpdateOverlayCursor();
+    interaction_overlay::Draw(false,interaction_pose_service::CurrentView());
     return;
   }
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+  if(poser_close::Closing()) {
+    ImGui::Begin("Endfield Poser",nullptr,ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::TextUnformatted(u8"正在关闭 Poser…");
+    ImGui::TextWrapped(u8"正在恢复角色、镜头和衣物，请保持游戏运行。完成后面板自动关闭，重启游戏后重新加载。");
+    ImGui::End();return;
+  }
   SMCClearBindingPreview(); // A held preview button renews it during this draw.
   RuntimeThreadScope runtime;
   if (!runtime.ready) return;
@@ -640,23 +629,54 @@ void DrawPoserGui() {
     TakeLeftClick();
     return;
   }
-  if (!g_gameSideReady.load()) {
-    ImGui::Begin(u8"Endfield Poser");
-    ImGui::TextUnformatted(u8"正在等待游戏功能就绪…");
-    ImGui::End();
-    return;
+  if(poser_recording::busy) {
+    g_inputHoverGizmo=false;g_inputDragging=false;TakeLeftClick();
+    DrawMmdRecordingProgress();return;
   }
   DrawPoserGuiBody();
 }
 
-// 外部控制（PostMessage WM_APP+90 触发，绕过反作弊输入拦截）：
-// 1=冻结/解冻 2=T-pose
-static void ExtControl(int code) {
+static void DrawPoserGuiJob() {
+  // Log the native stack before GameTasks transports the exception back to the
+  // overlay thread. The rethrow alone only identifies the waiting thread.
+  static std::atomic<uintptr_t> lastException{0};
+  __try { DrawPoserGuiOnGameThread(); }
+  __except ((LogNativeException("DrawPoserGui/game thread", GetExceptionInformation(), lastException),
+             EXCEPTION_CONTINUE_SEARCH)) {}
+}
+
+void DrawPoserGui() {
+  // Bootstrap agreement contains no game-object access and must work before
+  // hooks are installed. Runtime panels transfer exclusive ImGui CPU ownership
+  // to the game callback; the overlay thread waits before touching ImGui again.
+  if(!g_gameSideReady.load()) {
+    std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+    if(DrawUserAgreement())return;
+    ImGui::Begin(u8"Endfield Poser");
+    ImGui::TextUnformatted(u8"正在等待游戏功能就绪…");
+    ImGui::End();return;
+  }
+  auto &tasks=poser::GameThreadTasks();
+  auto job=tasks.submit(DrawPoserGuiJob);
+  auto state=tasks.wait(job,std::chrono::milliseconds(100));
+  if(state==poser::GameTasks::State::Failed)std::rethrow_exception(job->error);
+  if(state!=poser::GameTasks::State::Completed) {
+    g_inputHoverGizmo=false;g_inputDragging=false;
+    if (!g_overlayPanelsDraw) return;
+    ImGui::Begin(u8"Endfield Poser");
+    ImGui::TextUnformatted(u8"正在等待游戏画面更新…");
+    ImGui::End();
+  }
+}
+
+static void ExtControlOnGameThread(int code) {
+  if(!g_editorEnabled.load())return;
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+  if(poser_close::Closing())return;
   RuntimeThreadScope runtime;
   if (!runtime.ready) return;
   if (!poser_agreement::Allowed()) return;
-  if(MmdOwnsPose() || g_mmd.session.active || g_mmd.preview) { if(code==1){MmdStop();UnfreezeCharacter();} return; }
+  if(MmdOwnsCurrentActor() || g_mmd.preview) { if(code==1){MmdStop();UnfreezeCharacter();} return; }
   switch (code) {
   case 1:
     if (g_frozen) {
@@ -674,10 +694,17 @@ static void ExtControl(int code) {
   }
 }
 
-// GUI 线程退出前收尾（在已 attach IL2CPP 的线程上执行）：
+static void ExtControl(int code) {
+  poser::GameThreadTasks().submit([code](){ExtControlOnGameThread(code);});
+}
+
+// GUI 线程请求收尾，恢复操作由已校验的游戏回调执行：
 // 冻结状态下禁用插件/卸载时，把 Animator、IK、布料物理、形态键都还原回去，
 // 否则头发布料会一直僵在冻结姿态。
-static void OnGuiShutdownRestore() {
+static void RestoreGameActorsOnShutdown() {
+  poser_jelly::Shutdown();
+  poser_clean_view::Request(poser_clean_view::Visible);
+  if(poser_close::Closing())return; // Already restored by the game-thread close flow.
   // During game shutdown its objects are being destroyed, not handed back to
   // gameplay. Avoid restoration, import joins or reattaching to a closing VM.
   if (RuntimeClosing()) {Log("[EXIT] editor stopped; skipped game-object restoration");return;}
@@ -685,14 +712,22 @@ static void OnGuiShutdownRestore() {
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
   RuntimeThreadScope runtime;
   if (!runtime.ready) return;
-  poser_jelly::Shutdown();
   mmd_camera::SetFixed(false);
-  MmdStop();
+  poser_capture::Cancel();
+  first_person::Disable();
+  interaction_pose_service::ReleaseNow("disabled");
+  MmdStopAll();
+  external_hands::Shutdown();
   s_mmdClosing.store(true);
+  poser_blender::RequestShutdown();
   if(HWND dialog=s_mmdDialog.load()) PostMessageW(dialog,WM_CLOSE,0,0);
-  if(g_mmd.loading) { g_mmd.loader.wait(); g_mmd.loading=false; }
-  if(g_squad.loading) {g_squad.loader.wait();g_squad.loading=false;}
-  if(g_mmd.faceLibraryLoading) { g_mmd.faceLoader.wait(); g_mmd.faceLibraryLoading=false; }
+  for(auto &entry:s_mmdPlayers.all()) {
+    auto &m=*entry.second;
+    if(m.loading) {g_retiredImports.motion.push_back(std::move(m.loader));m.loading=false;}
+    if(m.faceLibraryLoading) {g_retiredImports.face.push_back(std::move(m.faceLoader));m.faceLibraryLoading=false;}
+  }
+  if(g_squad.loading) {g_retiredImports.motion.push_back(std::move(g_squad.loader));g_squad.loading=false;}
+  if(g_mmd.faceLibraryLoading) {g_retiredImports.face.push_back(std::move(g_mmd.faceLoader));g_mmd.faceLibraryLoading=false;}
   if (g_frozen) {
     Log("[POSER] shutdown: unfreeze + restore (frozen=%d)", (int)g_frozen);
     UnfreezeCharacter();
@@ -700,17 +735,107 @@ static void OnGuiShutdownRestore() {
   }
   ReleaseAllGrips(); // 后台还冻结着的角色也要把写者还回去
   SMCReleaseFreeze();
+  g_actorRegistry.clear([](const std::string &key){g_charStates.erase(key);});
+  g_curCharKey.clear();
+  MmdClearActors();
   }
+}
+static void OnGuiShutdownRestore() {
+  if(RuntimeClosing())return;
+  g_actorRestoreRequested.store(true);
   // Let the normal game callback finish cloth restoration without holding the
   // pose lock or issuing Unity cloth commands from the overlay thread.
   const ULONGLONG deadline=GetTickCount64()+1000;
   while (GetTickCount64()<deadline) {
     { std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
-      if (!s_cloth.active && !s_cloth.releasing && !ClothSquadRestoring() &&
-          !mmd_camera::restorePending.load() && !mmd_camera::fixedHolding.load()) return; }
+      if (!g_actorRestoreRequested.load() && !ClothActorsRestoring() && !mmd_camera::restorePending.load() &&
+          !mmd_camera::fixedHolding.load() && !first_person::headHolding.load() &&
+          s_mmdVisibilityRetired.empty() && !mmd_visibility::CullingPending() &&
+          !poser_clean_view::Pending() && poser_blush::actors.empty() && !poser_capture::busy) return; }
     Sleep(10);
   }
   Log("[CLOTH-RESTORE-PENDING] game callback has not completed shutdown restoration");
+}
+
+static void RequestToolClose() {
+  if(!poser_close::state.request())return;
+  interaction_local::StopAll();
+  g_pluginEnabled=false;SignalWebServerQuit();g_hotkeyPollRun=0;
+  poser_clean_view::Request(poser_clean_view::Visible);
+  poser_capture::Cancel();
+  InterlockedExchange(&g_mmdHotkeyRequests,0);TakeHotkeyFreeze();
+  s_mmdClosing=true;poser_blender::closing=true;
+  if(HWND dialog=s_mmdDialog.load())PostMessageW(dialog,WM_CLOSE,0,0);
+  if(HWND dialog=poser_blender::fileDialog.load())PostMessageW(dialog,WM_CLOSE,0,0);
+  Log("[TOOL-CLOSE] requested; game-thread restoration pending; restart-only=1");
+}
+static bool ToolAttachmentsRestored() {
+  if(poser_capture::busy)return false;
+  if(poser_clean_view::Pending())return false;
+  if(mmd_music_mute::Pending()||poser_frame_limit::held||!poser_blush::actors.empty())return false;
+  if(mmd_camera::restorePending.load()||mmd_camera::fixedHolding.load()||first_person::headHolding.load()||
+      !s_mmdVisibilityRetired.empty()||mmd_visibility::CullingPending()||!g_frozenGrips.empty())return false;
+  for(unsigned slot=0;slot<ClothActorCount;++slot) {
+    if(!s_ClothActorRequest.TryAt(slot)&&!s_clothActors.TryAt(slot))continue;
+    ClothActorScope scope(slot);
+    if(ClothActorEngaged(slot)||ClothBonePending()||ClothBoneLeased()||
+        ClothAttachmentPending()||ClothCalfPending())return false;
+  }
+  return true;
+}
+static DWORD WINAPI ToolCloseWorker(LPVOID) {
+  // No joins on Unity/overlay callbacks or under g_poseMutex. Keep trampoline
+  // storage and this DLL resident for callbacks already inside the original;
+  // disabling hooks restores their entry bytes without freeing live code.
+  HMODULE retained=nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+      reinterpret_cast<LPCWSTR>(&ToolCloseWorker),&retained);
+  poser_blender::Shutdown();
+  if(g_mmd.loading){g_mmd.loader.wait();g_mmd.loading=false;}
+  if(g_squad.loading){g_squad.loader.wait();g_squad.loading=false;}
+  if(g_mmd.faceLibraryLoading){g_mmd.faceLoader.wait();g_mmd.faceLibraryLoading=false;}
+  StopGuiThread();
+  for(HANDLE *handle:{&g_guiThreadHandle,&g_hotkeyThreadHandle}) {
+    if(*handle){WaitForSingleObject(*handle,INFINITE);CloseHandle(*handle);*handle=nullptr;}
+  }
+  if(!RuntimeClosing())BeginRuntimeQuit("user-tool-close");
+  while(g_runtimeAdmission.active())Sleep(10);
+#ifdef POSER_APPLEPIE
+  const auto result=poser_aph::client.Disable();
+  const bool submitted=result>=0;
+#else
+  const auto result=MH_DisableHook(MH_ALL_HOOKS);
+  const bool submitted=result==MH_OK||result==MH_ERROR_NOT_INITIALIZED;
+#endif
+  if(submitted) {
+    poser_close::state.phase=poser_close::Phase::Closed;
+    Log("[TOOL-CLOSE] complete; actors-restored=1 services-stopped=1 hooks-disabled=1 restart-only=1");
+  } else Log("[TOOL-CLOSE] hook detach failed=%d; services stopped, module retained",result);
+  return 0;
+}
+static void ToolCloseMaintenance() {
+  if(!poser_close::Closing()||!ClothOnMainThread()||RuntimeClosing())return;
+  if(poser_close::state.beginRestore()) {
+    interaction_pose_service::ReleaseNow("disabled");
+    poser_blender::End();mmd_camera::SetFixed(false);first_person::Disable();MmdStopAll();
+    poser_blender::restoreFixed=false;poser_blender::fixedReferences.reset();
+    if(g_frozen)UnfreezeCharacter();
+    RestoreBlendShapes();ReleaseAllGrips();SMCReleaseFreeze();ResetSMCState();
+    FreeGripHandle(s_editorSMC.retainedCore);s_editorSMC.retainedCore=0;
+    g_charStates.clear();
+    for(unsigned slot=0;slot<ClothActorCount;++slot) {
+      if(!s_ClothActorRequest.TryAt(slot)&&!s_clothActors.TryAt(slot))continue;
+      ClothActorScope scope(slot);ClothRequestPlayback(false);ClothRelease("user-tool-close");
+    }
+    Log("[TOOL-CLOSE] restoring; original cloth/camera callbacks retained until ready");
+  }
+  if(poser_close::state.phase!=poser_close::Phase::Restoring)return;
+  MmdVisibilityDrain();
+  if(poser_close::state.beginDrain(ToolAttachmentsRestored())) {
+    HANDLE worker=CreateThread(nullptr,0,ToolCloseWorker,nullptr,0,nullptr);
+    if(worker)CloseHandle(worker);
+    else {poser_close::state.phase=poser_close::Phase::Restoring;Log("[TOOL-CLOSE] worker creation failed; retry on next game frame");}
+  }
 }
 
 // 姿态文件扩展：从骨 + 形态键（skeleton.h 通过钩子调用，避免底层反向包含）
@@ -746,7 +871,7 @@ static void PoseApplyExtras(const PoseDoc &doc) {
 // 命令：toggle / freeze / tpose / reset
 static void ProcessControlFileBody() {
   // File polling itself must not keep a managed runtime thread registered.
-  if (RuntimeClosing() || GetFileAttributesW(PoserFilePath(L"poser_control.txt").c_str())==INVALID_FILE_ATTRIBUTES) return;
+  if (RuntimeClosing() || poser_close::Closing() || GetFileAttributesW(PoserFilePath(L"poser_control.txt").c_str())==INVALID_FILE_ATTRIBUTES) return;
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
   RuntimeThreadScope runtime;
   if (!runtime.ready) return;
@@ -755,6 +880,7 @@ static void ProcessControlFileBody() {
     return;
   char line[32768];
   while (fgets(line, sizeof(line), f)) {
+    if(poser_close::Closing())break;
     if(strlen(line)>=3 && memcmp(line,"\xef\xbb\xbf",3)==0)
       memmove(line,line+3,strlen(line+3)+1);
     char *e = line + strlen(line) - 1;
@@ -762,6 +888,7 @@ static void ProcessControlFileBody() {
       *e-- = 0;
     if (!*line)
       continue;
+    if(strcmp(line,"close_poser")==0){RequestToolClose();break;}
     if (!poser_agreement::Allowed() && strcmp(line, "toggle") != 0) {
       Log("[CTRL] command ignored: user agreement required");
       continue;
@@ -820,7 +947,7 @@ static void ProcessControlFileBody() {
       g_guiVisible = !g_guiVisible;
       Log("[CTRL] file toggle -> %d", (int)g_guiVisible);
     } else if (strcmp(line, "freeze") == 0) {
-      if(MmdOwnsPose() || g_mmd.session.active || g_mmd.preview) {MmdStop();UnfreezeCharacter();RestoreBlendShapes();continue;}
+      if(MmdOwnsCurrentActor() || g_mmd.preview) {MmdStop();UnfreezeCharacter();RestoreBlendShapes();continue;}
       if (g_frozen) {
         UnfreezeCharacter();
         RestoreBlendShapes();
@@ -828,9 +955,9 @@ static void ProcessControlFileBody() {
         FreezeCharacter();
       }
     } else if (strcmp(line, "tpose") == 0) {
-      if(!MmdOwnsPose()) ApplyTPose();
+      if(!MmdOwnsCurrentActor()) ApplyTPose();
     } else if (strcmp(line, "reset") == 0) {
-      if(!MmdOwnsPose()) ApplyPoseSnapshot();
+      if(!MmdOwnsCurrentActor()) ApplyPoseSnapshot();
     } else if (strncmp(line, "select ", 7) == 0) {
       const char *boneName = line + 7;
       if (SelectBoneByName(boneName))
@@ -857,10 +984,10 @@ static void ProcessControlFile() {
 
 static void SignalGameQuit() {
   // No pose mutex, thread joins or Unity calls on the shutdown notification.
-  g_guiRunning=false;g_hotkeyPollRun=0;g_webRunning=false;
+  interaction_local::StopAll();
+  poser::GameThreadTasks().close();
+  g_guiRunning=false;g_hotkeyPollRun=0;SignalWebServerQuit();
   g_frameRunning.store(false);
-  // The fallback timer wakes at least every 9ms; avoid racing the GUI closing
-  // its event handle by signalling it from another thread here.
   s_mmdClosing.store(true);
   if (HWND dialog=s_mmdDialog.load()) PostMessageW(dialog,WM_CLOSE,0,0);
 }
@@ -871,94 +998,221 @@ static void FinalizeGameQuit() {
   Log("[EXIT] music stopped; runtime teardown may continue");
 }
 
+#ifdef POSER_APPLEPIE
+namespace poser_aph {
+using GameUpdate = applepie::endfield::GameAppUpdate<1020>;
+static applepie::Subscription gameUpdateObserver;
+static APH_Result APH_CALL OnGameUpdate(APH_Owner, const APH_SharedEvent* event, void*) {
+  if (event->phase != APH_AFTER || event->payload_bytes != sizeof(APH_EfVoid) ||
+      RuntimeClosing() || !CurrentRuntimeThread()) return APH_OK;
+  const DWORD thread = GetCurrentThreadId();
+  InterlockedCompareExchange(&g_gameLogicThreadId, LONG(thread), 0);
+  if (DWORD(InterlockedCompareExchange(&g_gameLogicThreadId, 0, 0)) != thread) return APH_OK;
+  if (g_gameSideReady.load()) {
+    static bool reported = false;
+    if (!reported) { reported = true; Log("[APH] verified GameApp.Update callback on game thread %lu", thread); }
+    if (cancelling.load()) SampleGameRenderFrame(3);
+  }
+  return APH_OK;
+}
+
+static bool InstallGameUpdate() {
+  size_t count = 0;
+  auto assemblies = il2cpp_domain_get_assemblies(il2cpp_domain_get(), &count);
+  auto klass = FindClass("Beyond", "GameApp", assemblies, count);
+  auto method = klass ? FindMethod(klass, "Update", 0) : nullptr;
+  uint32_t flags = 0;
+  if (!method || !il2cpp_method_get_flags || !il2cpp_method_get_return_type ||
+      !il2cpp_type_get_type || !il2cpp_method_get_param_count ||
+      !static_cast<MInfo*>(method)->mp ||
+      (il2cpp_method_get_flags(method, &flags) & 0x10) ||
+      il2cpp_method_get_param_count(method) != 0 ||
+      il2cpp_type_get_type(il2cpp_method_get_return_type(method)) != 1) return false;
+  auto result = GameUpdate::Request(client, 1020,
+      reinterpret_cast<GameUpdate::Function>(static_cast<MInfo*>(method)->mp));
+  if (result >= 0) result = GameUpdate::Listen(gameUpdateObserver, OnGameUpdate, nullptr,
+      APH_AFTER, APH_MODULE_OBSERVER);
+  if (result >= 0) result = Await([] { return GameUpdate::Advance(); });
+  if (result != APH_OK) Report("poser-bootstrap", "shared GameApp.Update", result);
+  return result == APH_OK;
+}
+}
+#endif
+
 static DWORD WINAPI InitThread(LPVOID) {
   OpenLog(PoserFilePath(L"poser_log.txt").c_str());
   Log("[POSER] === Endfield Poser v%s attached (build %s %s) ===",
       POSER_VERSION, __DATE__, __TIME__);
-  Log("[BUILD] %s", POSER_BUILD_DESCRIPTION);
+  LogRuntimeModulePath("attached-host", nullptr);
+  Log("[BUILD] %s", POSER_BUILD_FEATURES);
   LoadPoserConfig();
+  // Camera ownership is explicit per actor; a global saved toggle cannot identify a target.
   g_ikFeatureEnabled = g_ikEnabled;
   poser_agreement::accepted.store(TermsAccepted());
   poser_gaze::LoadProfiles();
+  poser_blush::Load();
+#if POSER_ENABLE_XXMI_BRIDGE
+  ModBridgeStartup();
+#endif
+
+
   Log("[AGREEMENT] revision %d: %s", poser_agreement::kRevision,
       poser_agreement::Allowed() ? "already accepted" : "confirmation required");
   MmdSquadInstall();
+  g_rosterCanSwitch=[](){return !g_blenderEditing&&!poser_recording::busy&&!poser_capture::busy;};
+  first_person::calibrateHeading=MmdFirstPersonHeading;
   g_beforeCharacterChange = PrepareCharacterHandoff;
+  g_beforeMmdCapture=[](){
+    if(g_actorContext.motionOwner==poser::MotionOwner::interaction)
+      interaction_pose_service::ReleaseNow("mmd_started");
+    external_hands::SuspendCurrent();
+  };
+  g_afterMmdStop=external_hands::MmdStoppedCurrent;
+  g_onFreezeReleased=[](){interaction_pose_service::OnUnfreeze();external_hands::SuspendCurrent();SMCReleaseFreeze();};
+  g_canCancelFreezeCloth=[](){return !g_mmd.session.active||g_mmd.session.animator==g_charAnimator;};
   g_renderPoseFinish=SecondaryBodyRender;
-  g_onFreezeReleased=SMCReleaseFreeze;
+  s_clothTurnMotionClock=MmdSimulationNow;
+  g_beforeGameRender=poser_recording::RenderPose;
+  g_vrBeforeRender=desktop_pose_service::Begin;
+  g_vrAfterRender=desktop_pose_service::End;
+  g_beforeFrameLock=poser_recording::FramePulse;
+  g_afterGameRender=poser_recording::Rendered;
   // 注册外部控制回调：PostMessage 通道（绕过反作弊对合成输入的拦截）
   SetExtControl(ExtControl);
-  SetExtPollFn(ProcessControlFile);
+  SetExtPollFn(nullptr); // Control files are consumed by the game callback.
   SetGuiShutdownFn(OnGuiShutdownRestore);
   g_poseCaptureExtras = PoseCaptureExtras;
   g_poseApplyExtras = PoseApplyExtras;
-  ULONGLONG start = GetTickCount64();
-  while (!GetModuleHandleW(L"GameAssembly.dll")) {
-    if (GetTickCount64() - start >= 180000) {
-      Log("[BOOT] GameAssembly.dll load timed out; plugin initialization skipped");
-      return 0;
-    }
-    Sleep(100);
-  }
+#ifdef POSER_APPLEPIE
+  const auto runtimeDeadline=GetTickCount64()+45000;
+  HMODULE runtimeModule = WaitForRuntimeModule(35000);
+#else
+  HMODULE runtimeModule = WaitForRuntimeModule();
+#endif
+  if (!runtimeModule) return 0;
   Log("[POSER] Resolving IL2CPP...");
-  if (!Resolve()) {
+  if (!Resolve(runtimeModule)) {
     Log("[POSER] ERROR: GameAssembly.dll not found or exports missing");
     return 0;
   }
+  g_runtimeQuitSignal=SignalGameQuit;
+  g_runtimeQuitFinalize=FinalizeGameQuit;
+#ifdef POSER_APPLEPIE
+  if (!poser_aph::InstallSharedShutdown()) return 0;
+#endif
+#ifndef POSER_APPLEPIE
   auto hookStatus = MH_Initialize();
   if (hookStatus != MH_OK && hookStatus != MH_ERROR_ALREADY_INITIALIZED) {
     Log("[BOOT] MinHook initialization failed (%d)", hookStatus);
     return 0;
   }
+#endif
+#ifdef POSER_APPLEPIE
+  const auto now=GetTickCount64();
+  if (now>=runtimeDeadline || !WaitForRuntimeReady(DWORD(runtimeDeadline-now)) ||
+      poser_aph::cancelling.load()) return 0;
+#else
   if (!WaitForRuntimeReady()) return 0;
-  {
-    RuntimeThreadScope runtime;
-    if (!runtime.ready) return 0;
-    g_runtimeQuitSignal = SignalGameQuit;
-    g_runtimeQuitFinalize = FinalizeGameQuit;
-    InstallRuntimeShutdownHooks();
-  }
-  {
-    std::lock_guard<std::mutex> lock(g_pluginLifecycleMutex);
-    g_pluginInitialized = true;
-    if (g_pluginEnabled) StartGuiThread();
-  }
-  // No managed thread is retained while waiting for user input.
-  while (!poser_agreement::Allowed() && !RuntimeClosing()) Sleep(50);
-  if (RuntimeClosing()) return 0;
-  // Prepare offline payloads without keeping a managed thread attached or
-  // blocking the UI pose lock while the installed asset index is read.
-  ClothInitializeHost();
-  std::lock_guard<std::recursive_mutex> poseLock(g_poseMutex);
+#endif
   RuntimeThreadScope runtime;
-  if (!runtime.ready) return 0;
-  Log("[POSER] Runtime ready and agreement accepted. Initializing game features.");
+  if (!runtime.ready) {
+    Log("[POSER] ERROR: cannot attach initialization thread");
+    return 0;
+  }
+  Log("[POSER] IL2CPP resolved. Initializing game hooks.");
+  InstallRuntimeShutdownHooks();
+  if (RuntimeClosing()) return 0;
+#ifdef POSER_APPLEPIE
+  if (!poser_aph::InstallGameUpdate()) return 0;
+#endif
+  g_frameThreadAllowed=[]() {
+    DWORD observed=DWORD(InterlockedCompareExchange(&g_gameLogicThreadId,0,0));
+    DWORD windowThread=g_gameHwnd?GetWindowThreadProcessId(g_gameHwnd,nullptr):0;
+    DWORD expected=observed?observed:windowThread;
+    return expected && expected==GetCurrentThreadId();
+  };
   InitGameHooks(); // Task 2.1：SetMainCharacter hook → 捕获 Animator/Entity
   g_characterFramePulse=[](){SampleGameRenderFrame(3);};
   mmd_camera::framePulse=[](){SampleGameRenderFrame(4);};
-  mmd_camera::needsCamera=[](){return poser_gaze::motionLock||poser_gaze::settings.mode==eye_gaze::Mode::Camera;};
-  mmd_camera::afterCamera=SMCGazeCameraTick;
+  mmd_camera::sampleClock=MmdSimulationNow;
+  mmd_camera::needsCamera=[](){
+    if(g_squad.active&&g_squad.gazeCamera)return true;
+    for(auto &entry:s_mmdPlayers.all())if(entry.second->session.active&&entry.second->gazeCamera)return true;
+    return poser_gaze::settings.mode==eye_gaze::Mode::Camera;
+  };
+  mmd_camera::afterCamera=[](void *camera) {
+    mmd_visibility::AfterCamera(camera);
+    SMCGazeCameraTick(camera);
+    interaction_pose_service::AfterCamera(camera);
+    if(poser_recording::busy)poser_recording::AfterCamera(camera);
+    if(poser_capture::busy)poser_capture::AfterCamera(camera,g_charAnimator,GetCharRootTransform(),FrameNow(),
+      g_pluginEnabled&&poser_agreement::Allowed()&&!poser_close::Closing());
+  };
   InstallSMCFaceHooks(); // Task 4.2：SkeletalMorph 表情 hook（参照 EIEM smc_face.h）
   s_clothThreadId = []() -> DWORD {
     DWORD observed=g_frameGameThreadId.load();
     return observed?observed:(g_gameHwnd?GetWindowThreadProcessId(g_gameHwnd,nullptr):0);
   };
-  s_clothHostEnabled=[](){return g_pluginEnabled;};
-  s_clothHostIdle=[](){return !MmdOwnsPose()&&!MmdSquadBusy()&&!g_mmd.preview;};
-  g_gameMaintenance = []() { ClothServiceActors(); };
-  InstallFrameHook();
+  s_clothHostEnabled=[](){return g_pluginEnabled.load();};
+  s_clothHostIdle=[](){return g_actorContext.motionOwner!=poser::MotionOwner::interaction&&
+      !MmdOwnsCurrentActor()&&!MmdSquadBusy()&&!g_mmd.preview;};
+  ClothInitializeHost();
+  g_gameMaintenance = []() {
+#ifdef POSER_APPLEPIE
+    poser_aph::PollGroups();
+#endif
+    CollectRetiredImports();
+    if(g_actorRestoreRequested.exchange(false))RestoreGameActorsOnShutdown();
+    poser::GameThreadTasks().drain();
+    if(g_editorEnabled.load())ProcessControlFile();
+    const bool allowed=g_pluginEnabled&&poser_agreement::Allowed()&&!poser_close::Closing();
+    // Shutdown and recording can bypass GameFrameTickBody. Revoke the
+    // local source here in those cases, but never step it twice per frame.
+    if(!interaction_pose_service::s_binding.local) interaction_pose_service::Tick(allowed);
+    else if(!allowed || !g_frameRunning.load() || poser_recording::busy)
+      interaction_pose_service::ReleaseNow("disabled");
+    interaction_overlay::Maintain();
+    vr_pose_service::Maintain();
+    desktop_pose_service::Maintain();
+    g_grabOverlayAvailable.store(allowed && g_editorEnabled.load() && interaction_overlay::Ready());
+    MmdPlaybackScope ownerScope;
+    mmd_music_mute::Tick(FrameNow(),allowed&&!g_mmdOfflineRecording&&g_mmd.muteGameMusic&&
+        g_mmd.musicEnabled&&g_mmd.musicVolume>0&&g_mmd.audio.running());
+    poser_clean_view::Tick(FrameNow(),allowed);poser_recording::Tick(FrameNow(),allowed);
+    poser_capture::Maintenance(FrameNow(),allowed);poser_frame_limit::Tick(FrameNow(),allowed);
+    ClothServiceActors();poser_blush::enabled=g_pluginEnabled&&!poser_close::Closing();
+    if(!poser_blush::enabled)poser_blush::RestoreAll();MmdVisibilityDrain();ToolCloseMaintenance();
+  };
+  SetPoseRequestHandler(HandlePoseRequest);
+  const bool renderHooks = InstallFrameHook();
+#ifdef POSER_APPLEPIE
+  if (!renderHooks || poser_aph::cancelling.load()) return 0;
+#endif
   mmd_camera::Initialize();
-  StartWebServer(); // 独立 UI：localhost HTTP 服务器（浏览器打开控制窗口）
   g_gameSideReady.store(true);
-
-  return 0;
+  {
+    std::lock_guard<std::mutex> lock(g_pluginLifecycleMutex);
+    g_pluginInitialized = true;
+#ifndef POSER_APPLEPIE
+    StartWebServer(); // 独立 UI：localhost HTTP 服务器（浏览器打开控制窗口）
+    Log("[POSER] Starting GUI thread.");
+    if (g_pluginEnabled) StartGuiThread();
+#endif
+  }
+  return 1;
 }
+
+#ifdef POSER_APPLEPIE
+#include "core/applepie_lifecycle.h"
+#endif
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(module);
+#ifndef POSER_APPLEPIE
     HANDLE thread = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);
+#endif
   }
   return TRUE;
 }

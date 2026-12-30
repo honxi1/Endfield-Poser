@@ -4,6 +4,7 @@
 #include "quat_math.h"
 #include <cstdint>
 namespace poser_jelly_math {
+inline bool MusicReady(bool enabled,double duration){return enabled&&std::isfinite(duration)&&duration>0;}
 inline double AdvanceSpin(double angle,double seconds,float speed) {
   if(!std::isfinite(angle)||!std::isfinite(seconds)||!std::isfinite(speed))return 0;
   seconds=(std::max)(0.0,(std::min)(.25,seconds));

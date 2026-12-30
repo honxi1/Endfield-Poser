@@ -1,5 +1,6 @@
 #pragma once
 #include "../collision/cloth_collision_math.h"
+#include "../resources/cloth_source_policy.h"
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -20,11 +21,41 @@ static ClothActorBank<ClothActorCommands> s_ClothActorCommands;
 #define s_clothBoneRequestedAt (s_ClothActorCommands.Get().requestedAt)
 #define s_clothBoneSeen (s_ClothActorCommands.Get().seen)
 #define s_collisionExportSeen (s_ClothActorCommands.Get().exportSeen)
+static std::atomic<eiem_cloth_source::Mode> s_clothSource{eiem_cloth_source::Mode::Disabled};
+static bool ClothSourceAvailable() {
+  return s_clothSource.load(std::memory_order_acquire)!=eiem_cloth_source::Mode::Disabled;
+}
+static bool ClothInstalledOnly() {
+  return s_clothSource.load(std::memory_order_acquire)==eiem_cloth_source::Mode::InstalledOnly;
+}
 static std::atomic<bool> s_clothAutoEnabled{true};
 static std::atomic<bool> s_clothSquadAutoEnabled{true};
-static std::atomic<bool> &ClothEnhancementSetting() {return s_clothActorIndex?s_clothSquadAutoEnabled:s_clothAutoEnabled;}
+struct ClothActorSetting {std::atomic<bool> enabled{true};};
+static ClothActorBank<ClothActorSetting> s_clothSingleSettings;
+static std::atomic<bool> &ClothEnhancementSetting() {
+  if(s_clothActorIndex>=1&&s_clothActorIndex<=4)return s_clothSquadAutoEnabled;
+  return s_clothActorIndex?s_clothSingleSettings.Get().enabled:s_clothAutoEnabled;
+}
+static std::atomic<const char *> s_clothCompatibilityIssue{nullptr};
+static bool ClothEnhancementEnabled() {
+  // Keep the user's saved preference. A failed live preparation can still
+  // use the game's original hair and clothing without enhanced bone leases.
+  if(g_clothPlaybackGate.Fallback() && s_ClothActorRequest.Get().live.active())return false;
+  // A newly selected actor has its own default-on preference, even if the
+  // installed catalog was rejected before this actor's slot was created.
+  return ClothSourceAvailable() &&
+      ClothEnhancementSetting().load(std::memory_order_acquire) &&
+      !s_clothCompatibilityIssue.load(std::memory_order_acquire);
+}
+static bool ClothRejectCompatibility(const char *reason) {
+  const char *expected=nullptr;
+  if(s_clothCompatibilityIssue.compare_exchange_strong(expected,reason,std::memory_order_acq_rel))
+    Log("[CLOTH-COMPAT] enhancementUnavailable=1 reason=%s originalPhysicsRetained=1 userSettingPreserved=1",reason);
+  return false;
+}
 static const char *CollisionListType = "System.Collections.Generic.List<BeyondDynamicBone.ColliderComponent>";
 static void ClothBoneQueueCommand(uint64_t session,bool stop) {
+  stop=stop||!ClothSourceAvailable();
   ClothEnhancementSetting().store(!stop,std::memory_order_release);
   s_clothBoneStopRequested.store(stop,std::memory_order_release);
   s_clothBoneSession.store(session,std::memory_order_release);
@@ -33,13 +64,14 @@ static void ClothBoneQueueCommand(uint64_t session,bool stop) {
   s_collisionInspect.store(true,std::memory_order_release);
 }
 static void ClothSetEnhancementEnabled(bool enabled) {
-  ClothActorScope scope(0);ClothBoneQueueCommand(s_cloth.owner.session,!enabled);
+  ClothBoneQueueCommand(s_cloth.owner.session,!enabled);
 }
 static void ClothSetSquadEnhancementEnabled(bool enabled) {
+  enabled=enabled&&ClothSourceAvailable();
   // Keep the squad's default independent of single-player presets and toggles.
   // UI requests only queue commands; native restoration stays on the game thread.
   s_clothSquadAutoEnabled.store(enabled,std::memory_order_release);
-  for(unsigned actor=1;actor<ClothActorCount;++actor) {
+  for(unsigned actor=1;actor<=4;++actor) {
     if(!ClothActorEngaged(actor))continue;
     ClothActorScope scope(actor);ClothBoneQueueCommand(s_cloth.owner.session,!enabled);
   }
@@ -69,7 +101,7 @@ struct CollisionUi {
   int boneKinds[8]{};
   bool boneApplied[8]{};
   int authoredApplied=0,autoConnectionsApplied=0,autoSkinApplied=0,autoPartialApplied=0;
-  int autoPreserved=0;
+  int autoPreserved=0,compatibilityPreserved=0;
   bool autoPreparing=false,autoChecked=false;
   char boneNames[8][64]{};
   char boneIssues[8][192]{};
@@ -453,21 +485,42 @@ static bool ClothPrefetchNeedsHooks();
 static void ClothPrefetchBoundary();
 static bool ClothTurnNeeded();
 static void ClothTurnBoundary();
+static bool ClothAttachmentPending();
+static bool ClothAttachmentNeeded();
+static void ClothAttachmentRelease();
+static void ClothAttachmentBoundary();
+static bool ClothCalfPending();
+static bool ClothCalfNeeded();
+static bool ClothCalfRetiring();
+static void ClothCalfContactsRelease();
+static void ClothCalfBoundary();
+static bool ClothSiEnvelopePending();
+static bool ClothSiEnvelopeNeeded();
+static void ClothSiEnvelopeRelease();
+static void ClothSiEnvelopeBoundary();
 
 static void ClothCollisionRelease(const char *reason) {
+  ClothAttachmentRelease();
+  ClothCalfContactsRelease();
+  ClothSiEnvelopeRelease();
   __try { ClothBoneRelease(reason); }
   __except (EXCEPTION_EXECUTE_HANDLER) {
     Log("[CLOTH-CONTACT-FAULT] release-retains-owned-references");
   }
 }
-static bool ClothCollisionNeedsMaintenance() { return ClothBonePending(); }
+static bool ClothCollisionNeedsMaintenance() { return ClothBonePending()||ClothAttachmentNeeded()||ClothCalfNeeded()||ClothSiEnvelopeNeeded(); }
 #include "../diagnostics/cloth_input_trace.h"
 #include "../diagnostics/cloth_collision_snapshot.h"
 #include "../native/cloth_native_runtime.h"
+#include "../native/cloth_calf_colliders.h"
 #include "../bonecloth/cloth_bonecloth_runtime.h"
 #include "../bonecloth/cloth_bonecloth_prefetch.h"
 #include "../diagnostics/cloth_bonecloth_trace.h"
+#include "../native/cloth_ribbon_response.h"
 #include "../native/cloth_turn_runtime.h"
+#include "../native/cloth_attachment_contacts.h"
+#include "../native/cloth_calf_contacts.h"
+#include "../native/cloth_si_envelope.h"
 static void CollisionPublishUi() {
   CollisionUi ui{};
   ui.session = s_cloth.active ? s_cloth.owner.session : 0;
@@ -481,15 +534,17 @@ static void CollisionPublishUi() {
   strncpy_s(ui.catalogSource,s_clothBoneCatalogSource,_TRUNCATE);
   strncpy_s(ui.boneIssue,s_clothBone.issue,_TRUNCATE);
   ui.boneCount=s_clothBoneCount;
+  ui.compatibilityPreserved=int(s_ClothActorBones.Get().incompatibleComponents.size());
   ui.autoPreparing=s_clothAutoWaiting && !s_clothAutoDeferred;
   if(s_clothAutoJob&&s_clothAutoJob->done.load(std::memory_order_acquire)&&s_clothAutoJob->session==s_cloth.owner.session&&s_clothAutoJob->generation==s_cloth.owner.generation) {
     ui.autoChecked=true;std::set<std::string> generated;
-    if(s_clothAutoLease)for(const auto &p:s_clothAutoLease->profiles)generated.insert(p->view.component);
+    if(s_clothAutoLease)for(const auto &p:s_clothAutoLease->profiles)
+      if(!s_ClothActorBones.Get().incompatibleComponents.count(p->view.component))generated.insert(p->view.component);
     for(const auto &c:s_clothAutoJob->query.cloths)if(!generated.count(c.name))++ui.autoPreserved;
   }
   for(int n=0;n<ui.boneCount;++n) {
     const auto &s=s_clothBoneSlots[n];
-    ui.boneRestoring|=(s.pending||s.lease) && (s.stopRequested||s.tx.cancelled||s.local.cleanup||s.supportCleanup);
+    ui.boneRestoring|=(s.pending||s.lease) && (s.stopRequested||s.tx.cancelled||s.local.cleanup||s.supportCleanup||s.calfCleanup);
     ui.boneKinds[n]=ClothBoneSourceKind(s.profile);const int applied=ClothBoneAppliedKind(s,s_cloth.owner);ui.boneApplied[n]=applied!=0;
     if(applied==1)++ui.authoredApplied;else if(applied==2)++ui.autoConnectionsApplied;else if(applied==3)++ui.autoSkinApplied;else if(applied==4)++ui.autoPartialApplied;
     strncpy_s(ui.boneNames[n],s.profile?s.profile->component:"pending",_TRUNCATE);
@@ -531,6 +586,7 @@ static void ClothCollisionServiceUi() {
 }
 static void ClothCollisionMaintenance() {
   if (!ClothOnMainThread() || !ClothCollisionNeedsMaintenance()) return;
+  if((ClothAttachmentNeeded()||ClothCalfNeeded()||ClothSiEnvelopeNeeded())&&s_clothInputHookInstaller)s_clothInputHookInstaller();
   __try { ClothBoneService(false, ClothFrame()); }
   __except (EXCEPTION_EXECUTE_HANDLER) {
     ClothBoneRelease("maintenance-native-exception");

@@ -3,6 +3,7 @@
 #include "../bonecloth/cloth_bonecloth_profile.h"
 #include "../bonecloth/cloth_bonecloth_coat_source.h"
 #include "../bonecloth/cloth_bonecloth_body_source.h"
+#include "../bonecloth/cloth_bonecloth_sleeve_source.h"
 #include "../bonecloth/cloth_bonecloth_graph_order.h"
 #include <algorithm>
 #include <cmath>
@@ -87,7 +88,8 @@ inline void Validate(const Profile &s) {
   Require(p.runtimeSeparatedCoat?(eiem_cloth_asset::SourceSeparatedCoat(p)&&p.releasedFixed==s.releasedFixed.data()&&
       p.releasedFixedCount==int(s.releasedFixed.size())):(s.releasedFixed.empty()&&!p.releasedFixedCount&&!p.releasedFixed));
   Require(s.candidateAttributes.empty()?p.candidateAttributes==nullptr:
-      (s.candidateAttributes.size()==s.bones.size()&&p.candidateAttributes==s.candidateAttributes.data()&&eiem_cloth_asset::SourceInactiveCoat(p)));
+      (s.candidateAttributes.size()==s.bones.size()&&p.candidateAttributes==s.candidateAttributes.data()&&
+      (eiem_cloth_asset::SourceInactiveCoat(p)||eiem_cloth_asset::SourceMingheCoatSelection(p))));
   if(p.candidateAttributes){candidate=s.bones;for(size_t n=0;n<candidate.size();++n)candidate[n].attribute=s.candidateAttributes[n];p.bones=candidate.data();p.candidateAttributes=nullptr;}
   Require(p.legRequiredMask<=15&&p.legListedMask<=15);
   Require(!p.runtimeUnowned||(p.runtimeGenerated&&p.loop&&p.rootCount>=4&&p.rootCount<=16&&p.depth>=3&&p.depth<=8&&
@@ -99,7 +101,9 @@ inline void Validate(const Profile &s) {
       !p.candidateIgnoredCount&&!p.ownershipCount&&p.nativeGraphCount==1));
   const bool ribbon=p.ribbonSource&&p.runtimeGenerated&&!p.loop&&p.rootCount==1&&p.boneCount==9&&p.depth==5&&p.prefabSha&&p.component&&
       !strcmp(p.prefabSha,"d911c12a646d6f4c3f5068b63768c38b6a6a13c6fa2d58710c2b42ead69beda4")&&!strcmp(p.component,"MC_Seraph_Skirt_Ribbon");
-  Require(!p.ribbonSource||ribbon);Require((p.rootCount>=2||ribbon) && (!p.loop||p.rootCount>=3) && p.EffectiveCount()<=128 && p.EffectiveCount()<=p.boneCount);
+  const bool sleeve=eiem_cloth_asset::JsspsiSleeveSource(p);
+  Require(!p.runtimeSleeve||sleeve);
+  Require(!p.ribbonSource||ribbon);Require((p.rootCount>=2||ribbon||sleeve) && (!p.loop||p.rootCount>=3) && p.EffectiveCount()<=128 && p.EffectiveCount()<=p.boneCount);
   Require(s.inputAnchors.size()<=16&&p.inputAnchorCount==int(s.inputAnchors.size())&&(s.inputAnchors.empty()||p.runtimeGenerated));
   Require(p.sourceBranchCount==int(s.sourceBranches.size())&&(s.sourceBranches.empty()||eiem_cloth_asset::SourceShortSides(p)));
   Require(s.roots.size()==size_t(p.rootCount)&&s.originalRoots.size()==s.roots.size()&&s.bones.size()==size_t(p.boneCount));
@@ -139,7 +143,10 @@ inline void Validate(const Profile &s) {
   Require(activeCount==p.EffectiveCount());
   for(int n=0;n<p.boneCount;++n)if(p.bones[n].attribute&&!p.Passive(n)){
     std::vector<int> children;for(int k=n+1;k<p.boneCount;++k)if(p.bones[k].parent==n&&p.bones[k].attribute&&!p.Passive(k))children.push_back(k);
-    if(children.size()>1){Require(p.runtimeFixedForks&&children.size()==2&&p.bones[n].attribute==1&&p.bones[children[0]].attribute==2&&p.bones[children[1]].attribute==2);++forks;}
+    if(children.size()>1){Require(p.runtimeFixedForks&&children.size()==2&&p.bones[n].attribute==1&&
+        p.bones[children[0]].attribute==p.bones[children[1]].attribute&&
+        (p.bones[children[0]].attribute==2||(p.runtimeGenerated&&p.bones[children[0]].attribute==1&&
+        eiem_cloth_asset::SourceMingheCoat(p.prefabSha,p.component))));++forks;}
   }
   Require(p.runtimeFixedForks==(forks>0));
   for(int n=0;n<p.rootCount;++n) {Require(roots.insert(p.roots[n]).second&&old.insert(p.originalRoots[n]).second);}
@@ -177,7 +184,7 @@ inline void Validate(const Profile &s) {
   if(p.nativeGraphCount) {
     Require(activeCount==p.EffectiveCount());
     for(const auto &g:s.graphs) {
-      Require((g.faceCount>0||(ribbon&&g.faceCount==0&&g.lineCount==4)||(p.runtimeBodyOnly&&g.faceCount==0&&g.lineCount==25))&&g.faceCount<=256&&g.lineCount<=128);
+      Require((g.faceCount>0||(ribbon&&g.faceCount==0&&g.lineCount==4)||(sleeve&&g.faceCount==0&&g.lineCount==6)||(p.runtimeBodyOnly&&g.faceCount==0&&g.lineCount==25))&&g.faceCount<=256&&g.lineCount<=128);
       std::set<std::array<int,3>> faces;std::set<std::array<int,2>> edges,lines;
       for(int n=0;n<g.faceCount;++n) {
         auto f=g.faces[n];std::sort(f.begin(),f.end());

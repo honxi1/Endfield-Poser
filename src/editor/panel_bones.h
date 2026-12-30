@@ -216,22 +216,24 @@ static void DrawRootPositionSection() {
     SetBoneLocalPos(rootT, Vec3{rp[0], rp[1], rp[2]});
 }
 
-static void DrawBoneTreePanel() {
+static void DrawBoneTreePanel(bool poseOwned, bool mmdPlaying) {
   if (!g_showBoneParams)
     return;
-  // 默认放主面板右侧：主面板高度随状态变化（冻结后会多出 root 滑条），放左下会重叠
-  poser_ui::NextPanel(u8"骨骼参数", {340, 10}, {}, {340, 100}, g_resetPanelLayoutFrames > 0);
+  poser_ui::NextPanel(u8"骨骼参数", {445, 10}, {}, {340, 100}, g_resetPanelLayoutFrames > 0);
   if (!ImGui::Begin(u8"\u9aa8\u9abc\u53c2\u6570", &g_showBoneParams,
                    ImGuiWindowFlags_NoCollapse |
-                       ImGuiWindowFlags_AlwaysAutoResize)) {
+                       ImGuiWindowFlags_AlwaysAutoResize |
+                       (g_pinPanels ? ImGuiWindowFlags_NoMove : 0))) {
     ImGui::End();
     return;
   }
+  ImGui::BeginDisabled(poseOwned);
   ImGui::TextDisabled(u8"\u5728 3D \u89c6\u56fe\u91cc\u70b9\u9009\u9aa8\u9abc\uff08\u9700\u52fe\u9009\u5168\u91cf\u9aa8\u9abc\uff09");
   ImGui::Separator();
   DrawBoneParams();
   DrawIkPanel();
   ImGui::Separator();
-  DrawRootPositionSection(); // 人物位置（原在主面板）
+  if (!mmdPlaying) DrawRootPositionSection();
+  ImGui::EndDisabled();
   ImGui::End();
 }

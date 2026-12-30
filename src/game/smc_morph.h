@@ -1,4 +1,5 @@
 #pragma once
+#include "core/tool_close_state.h"
 
 // SkeletalMorph（SMC）游戏原生表情驱动。
 //
@@ -23,12 +24,13 @@
 #include "core/game_hooks.h"
 #include "core/user_agreement.h"
 #include "math/character_face.h"
+#include "math/face_eyelid.h"
 #include "math/mmd_face_controls.h"
 #include "game/smc_automation.h"
 #include "game/eye_gaze.h"
+#include "game/blush.h"
 
 // ---- 常量 ----
-#define SMC_MAX_BIGLIST 8192
 #define SMC_MAX_FACE_BONES 256
 #define SMC_BONE_MAP_SIZE 512
 #define SMC_NUM_MOUTH 5
@@ -41,17 +43,27 @@ struct SMCMorphBoneEntry {
   int32_t boneID;
   float deltaPosX, deltaPosY, deltaPosZ;
   float deltaRotX, deltaRotY, deltaRotZ;
-  float pad[3];
+  float deltaScaleX, deltaScaleY, deltaScaleZ;
 };
 #pragma pack(pop)
 static_assert(sizeof(SMCMorphBoneEntry) == 44,
               "SMCMorphBoneEntry must be 44 bytes");
+
+// Bound corrupt native lengths by bytes, not a character-specific entry count.
+// Valid snapshots allocate exactly the complete NativeArray (Sweetpie: 8716).
+static constexpr size_t SMC_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+struct SMCMorphMappingEntry {
+  int32_t id, nameHash, tagHash, partType, boneOffset, boneLen;
+  void *bones;
+};
+static_assert(sizeof(SMCMorphMappingEntry) == 32, "Native morph mapping layout");
 
 // SMC 维护的面部骨骼快照（局部位姿 + transform 引用）
 struct SMCFaceBone {
   float px, py, pz;
   float rx, ry, rz, rw;
   void *transform;
+  Vec3 scale{1,1,1};
 };
 
 struct SMCMouthShape {
@@ -99,6 +111,7 @@ static int s_offSmcEyeLookAt = -1;
 static int s_offPhonemeWeights = -1;    // m_phonemesWeights（口型权重）
 static int s_offMicroExprWeights = -1;  // m_microExpressionWeights（微表情权重）
 static int s_offMainEmotion = -1;       // m_mainEmotion（当前表情 Pose）
+static int s_offBaseBonePose = -1;
 
 #include "game/smc_actor_state.h"
 
@@ -142,9 +155,11 @@ static void SMCFaceSelectProfile(std::shared_ptr<const character_face::Profile> 
 
 
 static void SMCFaceInvalidate() {
+  SMCActiveState()->interactionFaceMailbox={};
   poser_gaze::Reset(true,SMCGazeContext());
-  s_activeSMC->bindingPreview={};s_activeSMC->bindingPreviewDeadline=0;
+  SMCActiveState()->bindingPreview={};SMCActiveState()->bindingPreviewDeadline=0;
   s_manualFace={};
+  SMCActiveState()->eyelids={};
   s_faceNodes.clear();s_characterBinding={};s_characterProfile.reset();s_characterModel.clear();s_characterBindingGeneration=0;
   s_faceHierarchy={};s_faceBindingRevision=-1;++s_faceGeneration;
   s_faceRegions.fill(-1);
@@ -202,6 +217,36 @@ static void ResolveSMCMouthShapes(void *smcBase);
 static void SMCCaptureBigList(void *smcBase);
 static void SMCRestoreBigList();
 static void SMCWriteTouchedBones();
+static Vec3 SMCFaceScale(void *transform);
+using SMCMotionNativeDelta=face_native::Delta;
+using SMCMotionNativeDeltaArray=std::array<SMCMotionNativeDelta,SMC_MAX_FACE_BONES>;
+static bool SMCMotionNativeDeltas(const float *weights,SMCMotionNativeDeltaArray &deltas);
+static Quat SMCNativeCorrection(int index,Vec3 delta) {
+  const auto &rest=s_faceRestPose[index];
+  return face_native::Correction(SMCActiveState()->nativeReference[index],
+      {rest.rx,rest.ry,rest.rz,rest.rw},delta);
+}
+// The native baseline keeps the authored Euler branch. The actual Transform
+// snapshot remains the zero pose and also preserves any prefab rest offset.
+static void SMCCaptureNativeReference(void *core) {
+  SMCActiveState()->nativeReference={};
+  if(!core||s_offBaseBonePose<0)return;
+  struct NativePose {Vec3 position,euler,scale;uint32_t dirty;};
+  static_assert(sizeof(NativePose)==40,"SMC native pose layout");
+  __try {
+    auto header=static_cast<char *>(core)+s_offBaseBonePose;
+    auto data=*reinterpret_cast<NativePose **>(header);
+    int count=*reinterpret_cast<int *>(header+8);
+    if(!data||count!=s_faceBoneCount||count>SMC_MAX_FACE_BONES)return;
+    int captured=0;
+    for(int i=0;i<count;++i) {
+      const auto &v=data[i];
+      if(!std::isfinite(Len(v.euler))||Len(v.euler)>10000||!std::isfinite(Len(v.scale)))continue;
+      SMCActiveState()->nativeReference[i]={v.euler,true};++captured;
+    }
+    Log("[SMC] native Euler baseline: %d/%d bones",captured,count);
+  } __except(1) {SMCActiveState()->nativeReference={};}
+}
 
 // ---- SMC 实例归属判定 ----
 // 摄影模式里场上每个角色都有自己的 SkeletalMorphCore，而且都会调用
@@ -353,6 +398,31 @@ static void SMCFirstBoneName(void *smc, char *buf, int sz) {
 // morphId 就是 hashmap 里的 vi[0]）。这里一次性探明元素结构（float[] 或对象数组 +
 // 其中的 float 权重字段），之后按 morphId 取值，把"当前脸上的表情"填进滑条。
 // 字段名 + 声明类型（只调反射，不解引用，绝对不会崩）
+static void SMCFreeTypeName(const char *s) noexcept {
+  if (!s || !hGA)
+    return;
+  using FreeFn = void (*)(void *);
+  static HMODULE cachedModule = nullptr;
+  static FreeFn fn = nullptr;
+  if (cachedModule != hGA) {
+    cachedModule = hGA;
+    fn = reinterpret_cast<FreeFn>(GetProcAddress(hGA, "il2cpp_free"));
+  }
+  if (fn)
+    fn(const_cast<char *>(s));
+}
+
+static void SMCFreeGCHandle(uint32_t &handle) noexcept {
+  uint32_t h = handle;
+  handle = 0;
+  if (!h || RuntimeClosing() || !il2cpp_gchandle_free)
+    return;
+  __try {
+    il2cpp_gchandle_free(h);
+  } __except (1) {
+  }
+}
+
 static void SMCDumpFieldsTyped(void *klass, const char *label) {
   if (!klass || !il2cpp_class_get_fields)
     return;
@@ -364,13 +434,14 @@ static void SMCDumpFieldsTyped(void *klass, const char *label) {
   while ((f = il2cpp_class_get_fields(klass, &it)) && n < 80) {
     const char *fn = il2cpp_field_get_name ? il2cpp_field_get_name(f) : "?";
     int fo = (int)il2cpp_field_get_offset(f);
-    const char *ftn = "?";
+    const char *ftnOwned = nullptr;
     if (il2cpp_field_get_type && il2cpp_type_get_name) {
       void *ft = il2cpp_field_get_type(f);
       if (ft)
-        ftn = il2cpp_type_get_name(ft);
+        ftnOwned = il2cpp_type_get_name(ft);
     }
-    Log("[SMC]   [0x%X] %s : %s", fo, fn ? fn : "?", ftn ? ftn : "?");
+    Log("[SMC]   [0x%X] %s : %s", fo, fn ? fn : "?", ftnOwned ? ftnOwned : "?");
+    SMCFreeTypeName(ftnOwned);
     n++;
   }
 }
@@ -484,20 +555,25 @@ static void SMCProbeEmotionPose(void *smc) {
     while ((f = il2cpp_class_get_fields(pc, &it)) && listed < 4) {
       const char *fn = il2cpp_field_get_name(f);
       int fo = (int)il2cpp_field_get_offset(f);
-      const char *ftn = "?";
+      const char *ftnOwned = nullptr;
       if (il2cpp_field_get_type && il2cpp_type_get_name) {
         void *ft = il2cpp_field_get_type(f);
         if (ft)
-          ftn = il2cpp_type_get_name(ft);
+          ftnOwned = il2cpp_type_get_name(ft);
       }
-      if (!ftn || !fn || !strstr(ftn, "List"))
+      if (!ftnOwned || !fn || !strstr(ftnOwned, "List")) {
+        SMCFreeTypeName(ftnOwned);
         continue;
+      }
       void *lst = *(void **)((char *)pose + fo);
-      if (!lst)
+      if (!lst) {
+        SMCFreeTypeName(ftnOwned);
         continue;
+      }
       int len = *(int *)((char *)lst + IL2CPP_LIST_SIZE);
       void *items = *(void **)((char *)lst + IL2CPP_LIST_ITEMS);
-      Log("[SMC] emotion: %s (%s) len=%d", fn, ftn, len);
+      Log("[SMC] emotion: %s (%s) len=%d", fn, ftnOwned, len);
+      SMCFreeTypeName(ftnOwned);
       if (!items || len <= 0 || len > 200)
         continue;
       listed++;
@@ -583,13 +659,15 @@ static void SMCProbeMorphWeights(void *smc) {
             if (fo < 0x10 || fo > 0x80)
               continue;
             const char *fn = il2cpp_field_get_name(f);
-            const char *ftn = "?";
+            const char *ftnOwned = nullptr;
             if (il2cpp_field_get_type && il2cpp_type_get_name) {
               void *ft = il2cpp_field_get_type(f);
               if (ft)
-                ftn = il2cpp_type_get_name(ft);
+                ftnOwned = il2cpp_type_get_name(ft);
             }
-            if (!ftn || !strstr(ftn, "Single"))
+            bool isSingle = ftnOwned && strstr(ftnOwned, "Single");
+            SMCFreeTypeName(ftnOwned);
+            if (!isSingle)
               continue;
             if (firstFloat < 0)
               firstFloat = fo;
@@ -675,13 +753,16 @@ static void SMCDropLockKeepWeights() {
   s_wasFrozen = false;
   SMCFaceInvalidate();
   SMCRestoreBigList();
+  SMCFreeGCHandle(SMCActiveState()->retainedCore);
   s_smcCore = nullptr;
   s_confirmedSMC = nullptr;
   s_frame = 0;
   s_bigListCaptured = false;
-  s_capturedLen = 0;
+  s_capturedExpression.clear();
+  SMCActiveState()->capturedBuffer = nullptr;
   s_faceBoneRefs = nullptr;
   s_faceBoneCount = 0;
+  SMCActiveState()->nativeReference={};
   s_faceBonesCaptured = false;
   s_captureNeutral = false;
   s_neutralFrames = 0;
@@ -717,95 +798,39 @@ static void SMCRejectInstanceAndDropLock(void *smc) {
 
 // 把某个滑条（0..4 口型，5.. 表情）的"单位权重增量"按骨累加；返回触及骨骼数
 static int SMCCollectSliderUnit(int idx, float (*uPos)[3], float (*uRot)[3],
-                                int *touched, int maxTouched) {
-  int n = 0;
-  if (idx < 0 || idx >= SMC_MAX_SLIDERS)
-    return 0;
-  if (idx < SMC_NUM_MOUTH) {
-    if (!s_mouthShapes[idx].resolved)
-      return 0;
-    int start = s_mouthShapes[idx].jobStartIdx;
-    int cnt = s_mouthShapes[idx].jobCount;
-    if (start < 0 || cnt <= 0 || start + cnt > s_capturedLen)
-      return 0;
-    for (int i = start; i < start + cnt; i++) {
-      const SMCMorphBoneEntry &e = s_capturedExpression[i];
-      int b = (e.boneID >= 0 && e.boneID < SMC_BONE_MAP_SIZE)
-                  ? s_boneIDToIdx[e.boneID]
-                  : -1;
-      if (b < 0 || b >= s_faceBoneCount)
-        continue;
-      if (fabsf(e.deltaPosX) > 1.0f || fabsf(e.deltaPosY) > 1.0f ||
-          fabsf(e.deltaPosZ) > 1.0f)
-        continue;
-      bool first = (uPos[b][0] == 0.0f && uPos[b][1] == 0.0f &&
-                    uPos[b][2] == 0.0f && uRot[b][0] == 0.0f &&
-                    uRot[b][1] == 0.0f && uRot[b][2] == 0.0f);
-      uPos[b][0] += e.deltaPosX;
-      uPos[b][1] += e.deltaPosY;
-      uPos[b][2] += e.deltaPosZ;
-      if (fabsf(e.deltaRotX) < 30.0f && fabsf(e.deltaRotY) < 30.0f &&
-          fabsf(e.deltaRotZ) < 30.0f) {
-        uRot[b][0] += e.deltaRotX;
-        uRot[b][1] += e.deltaRotY;
-        uRot[b][2] += e.deltaRotZ;
-      }
-      if (first && n < maxTouched)
-        touched[n++] = b;
-    }
-    return n;
+                                float (*uScale)[3], int *touched, int maxTouched) {
+  if(idx<0||idx>=SMC_NUM_MOUTH+s_extraMorphCount)return 0;
+  float weights[SMC_MAX_SLIDERS]={};weights[idx]=1;
+  SMCMotionNativeDeltaArray deltas{};
+  if(!SMCMotionNativeDeltas(weights,deltas))return 0;
+  int count=0;
+  for(int i=0;i<s_faceBoneCount;++i) {
+    const auto &d=deltas[i];
+    uPos[i][0]=d.position.x;uPos[i][1]=d.position.y;uPos[i][2]=d.position.z;
+    uRot[i][0]=d.rotation.x;uRot[i][1]=d.rotation.y;uRot[i][2]=d.rotation.z;
+    uScale[i][0]=d.scale.x;uScale[i][1]=d.scale.y;uScale[i][2]=d.scale.z;
+    if(Len(d.position)+Len(d.rotation)+Len(d.scale)>0&&count<maxTouched)touched[count++]=i;
   }
-  int em = idx - SMC_NUM_MOUTH;
-  if (em >= s_extraMorphCount)
-    return 0;
-  for (int t = 0; t < s_extraMorphs[em].targetCount; t++) {
-    const SMCExtraTarget &tgt = s_extraMorphs[em].targets[t];
-    if (!tgt.resolved || tgt.startIdx < 0 ||
-        tgt.startIdx + tgt.count > s_capturedLen)
-      continue;
-    bool isEye = (strncmp(tgt.endfieldName, "eye_", 4) == 0);
-    for (int i = tgt.startIdx; i < tgt.startIdx + tgt.count; i++) {
-      const SMCMorphBoneEntry &e = s_capturedExpression[i];
-      int b = (e.boneID >= 0 && e.boneID < SMC_BONE_MAP_SIZE)
-                  ? s_boneIDToIdx[e.boneID]
-                  : -1;
-      if (b < 0 || b >= s_faceBoneCount)
-        continue;
-      if (fabsf(e.deltaPosX) > 1.0f || fabsf(e.deltaPosY) > 1.0f ||
-          fabsf(e.deltaPosZ) > 1.0f)
-        continue;
-      bool first = (uPos[b][0] == 0.0f && uPos[b][1] == 0.0f &&
-                    uPos[b][2] == 0.0f && uRot[b][0] == 0.0f &&
-                    uRot[b][1] == 0.0f && uRot[b][2] == 0.0f);
-      uPos[b][0] += e.deltaPosX;
-      uPos[b][1] += e.deltaPosY;
-      uPos[b][2] += e.deltaPosZ;
-      if (!isEye && fabsf(e.deltaRotX) < 30.0f && fabsf(e.deltaRotY) < 30.0f &&
-          fabsf(e.deltaRotZ) < 30.0f) {
-        uRot[b][0] += e.deltaRotX;
-        uRot[b][1] += e.deltaRotY;
-        uRot[b][2] += e.deltaRotZ;
-      }
-      if (first && n < maxTouched)
-        touched[n++] = b;
-    }
-  }
-  return n;
+  return count;
 }
 
 // 目标总增量（相对中性脸）：位移向量 + 欧拉角向量
 static void SMCTargetDelta(int b, const SMCFaceBone *target, const SMCFaceBone *base,
-                           float *outPos, float *outEuler) {
+                           float *outPos, float *outEuler,float *outScale) {
   outPos[0] = target[b].px - base[b].px;
   outPos[1] = target[b].py - base[b].py;
   outPos[2] = target[b].pz - base[b].pz;
   Quat bq(base[b].rx, base[b].ry, base[b].rz, base[b].rw);
   Quat tq(target[b].rx, target[b].ry, target[b].rz, target[b].rw);
-  Quat d = NormQ(tq * Conj(bq));
-  Vec3 e = d.ToEulerDeg();
+  const auto &reference=SMCActiveState()->nativeReference[b];
+  Vec3 native=reference.valid?reference.euler:face_native::ToMaya(bq);
+  auto authored=NormQ(tq*Conj(bq)*face_native::FromMaya(native));
+  Vec3 e=face_native::ToMayaNear(authored,native)-native;
   outEuler[0] = e.x;
   outEuler[1] = e.y;
   outEuler[2] = e.z;
+  auto scale=target[b].scale-base[b].scale;
+  outScale[0]=scale.x;outScale[1]=scale.y;outScale[2]=scale.z;
 }
 
 static float SMCPoseResidual(const SMCFaceBone *a, const SMCFaceBone *b, int count) {
@@ -830,15 +855,19 @@ static void SMCHoldPoseAsWeights(const SMCFaceBone *target) {
     return;
   static float uPos[SMC_MAX_FACE_BONES][3];
   static float uRot[SMC_MAX_FACE_BONES][3];
+  static float uScale[SMC_MAX_FACE_BONES][3];
   static int touched[SMC_MAX_FACE_BONES];
   static float sumPos[SMC_MAX_FACE_BONES][3];
   static float sumRot[SMC_MAX_FACE_BONES][3];
+  static float sumScale[SMC_MAX_FACE_BONES][3];
   static float reqPos[SMC_MAX_FACE_BONES][3];
   static float reqRot[SMC_MAX_FACE_BONES][3];
+  static float reqScale[SMC_MAX_FACE_BONES][3];
   memset(sumPos, 0, sizeof(sumPos));
   memset(sumRot, 0, sizeof(sumRot));
+  memset(sumScale, 0, sizeof(sumScale));
   for (int b = 0; b < s_faceBoneCount; b++)
-    SMCTargetDelta(b, target, s_faceRestPose, reqPos[b], reqRot[b]);
+    SMCTargetDelta(b, target, s_faceRestPose, reqPos[b], reqRot[b],reqScale[b]);
   for (int i = 0; i < nSliders; i++)
     s_fitW[i] = 0.0f;
   // 坐标下降：每次把残差投影到该滑条的影响方向上
@@ -846,7 +875,8 @@ static void SMCHoldPoseAsWeights(const SMCFaceBone *target) {
     for (int idx = 0; idx < nSliders; idx++) {
       memset(uPos, 0, sizeof(uPos));
       memset(uRot, 0, sizeof(uRot));
-      int nt = SMCCollectSliderUnit(idx, uPos, uRot, touched, SMC_MAX_FACE_BONES);
+      memset(uScale, 0, sizeof(uScale));
+      int nt = SMCCollectSliderUnit(idx, uPos, uRot, uScale,touched, SMC_MAX_FACE_BONES);
       if (nt <= 0)
         continue;
       float num = 0.0f, den = 0.0f;
@@ -857,14 +887,16 @@ static void SMCHoldPoseAsWeights(const SMCFaceBone *target) {
         for (int c = 0; c < 3; c++) {
           float othersP = sumPos[b][c] - s_fitW[idx] * uPos[b][c];
           float othersR = sumRot[b][c] - s_fitW[idx] * uRot[b][c];
+          float othersS = sumScale[b][c] - s_fitW[idx] * uScale[b][c];
           num += (reqPos[b][c] - othersP) * uPos[b][c];
           num += (reqRot[b][c] - othersR) * uRot[b][c];
-          den += uPos[b][c] * uPos[b][c] + uRot[b][c] * uRot[b][c];
+          num += (reqScale[b][c] - othersS) * uScale[b][c];
+          den += uPos[b][c] * uPos[b][c] + uRot[b][c] * uRot[b][c]+uScale[b][c]*uScale[b][c];
         }
       }
       if (den < 1e-8f)
         continue;
-      float nw = s_fitW[idx] + num / den;
+      float nw = num / den;
       if (nw < 0.0f)
         nw = 0.0f;
       if (nw > 1.0f)
@@ -879,6 +911,7 @@ static void SMCHoldPoseAsWeights(const SMCFaceBone *target) {
           for (int c = 0; c < 3; c++) {
             sumPos[b][c] += dw * uPos[b][c];
             sumRot[b][c] += dw * uRot[b][c];
+            sumScale[b][c] += dw * uScale[b][c];
           }
         }
       }
@@ -886,13 +919,15 @@ static void SMCHoldPoseAsWeights(const SMCFaceBone *target) {
   }
   // 残差折进基准位姿：base = P − Σ w₀×增量（旋转用逆作用）
   int nz = 0;
+  SMCMotionNativeDeltaArray held{};
+  SMCMotionNativeDeltas(s_fitW,held);
   for (int b = 0; b < s_faceBoneCount; b++) {
     s_driveBase[b] = target[b];
-    s_driveBase[b].px -= sumPos[b][0];
-    s_driveBase[b].py -= sumPos[b][1];
-    s_driveBase[b].pz -= sumPos[b][2];
-    Quat back = Conj(Quat::FromEulerDeg(
-        Vec3(sumRot[b][0], sumRot[b][1], sumRot[b][2])));
+    s_driveBase[b].px -= held[b].position.x;
+    s_driveBase[b].py -= held[b].position.y;
+    s_driveBase[b].pz -= held[b].position.z;
+    s_driveBase[b].scale=target[b].scale-held[b].scale;
+    Quat back = Conj(SMCNativeCorrection(b,held[b].rotation));
     Quat tq(target[b].rx, target[b].ry, target[b].rz, target[b].rw);
     Quat bq = NormQ(back * tq);
     s_driveBase[b].rx = bq.x;
@@ -940,7 +975,7 @@ static void SMCSnapshotFacePose() {
     Vec3 p = GetBoneLocalPos(s_faceBoneRefs[i]);
     Quat r = GetBoneLocalRot(s_faceBoneRefs[i]);
     s_lastFacePoseBuf[i] = {p.x, p.y, p.z, r.x, r.y, r.z, r.w,
-                            s_faceBoneRefs[i]};
+                            s_faceBoneRefs[i],SMCFaceScale(s_faceBoneRefs[i])};
   }
   s_lastFacePoseValid = true;
 }
@@ -973,6 +1008,7 @@ static void ResolveSMCOffsets(void *cls) {
     s_offPhonemeWeights = getOff("m_phonemesWeights");
     s_offMicroExprWeights = getOff("m_microExpressionWeights");
     s_offMainEmotion = getOff("m_mainEmotion");
+    s_offBaseBonePose = getOff("m_baseBonePose");
     if (s_offSmcEyeLookAt < 0)
       s_offSmcEyeLookAt = getOff("enableEyeLookAtIK");
     if (s_offSmcEyeLookAt < 0)
@@ -999,12 +1035,11 @@ static void SMCCaptureBigList(void *smcBase) {
     int blOff = SafeOff(s_offBigList, 0x120, "smc.bigList");
     void *bigBuf = *(void **)((char *)smcBase + blOff);
     int bigLen = *(int *)((char *)smcBase + blOff + 8);
-    if (bigBuf && bigLen > 0 && bigLen < SMC_MAX_BIGLIST) {
-      if (bigLen > SMC_MAX_BIGLIST)
-        bigLen = SMC_MAX_BIGLIST;
-      memcpy(s_capturedExpression, bigBuf,
-             bigLen * sizeof(SMCMorphBoneEntry));
-      s_capturedLen = bigLen;
+    if (bigBuf && bigLen > 0 && size_t(bigLen) <= SMC_MAX_SNAPSHOT_BYTES / sizeof(SMCMorphBoneEntry)) {
+      s_capturedExpression.resize(size_t(bigLen));
+      memcpy(s_capturedExpression.data(), bigBuf,
+             s_capturedExpression.size() * sizeof(SMCMorphBoneEntry));
+      SMCActiveState()->capturedBuffer = bigBuf;
       s_bigListCaptured = true;
       int nonZero = 0;
       for (int i = 0; i < bigLen; i++) {
@@ -1025,6 +1060,9 @@ static void SMCCaptureBigList(void *smcBase) {
       Log("[SMC] BigList invalid: buf=%p len=%d", bigBuf, bigLen);
     }
   } __except (1) {
+    s_capturedExpression.clear();
+    SMCActiveState()->capturedBuffer = nullptr;
+    s_bigListCaptured = false;
     Log("[SMC] SMCCaptureBigList exception");
   }
 }
@@ -1037,8 +1075,8 @@ static void SMCRestoreBigList() {
     int blOff = SafeOff(s_offBigList, 0x120, "smc.bigList");
     void *bigBuf = *(void **)((char *)s_confirmedSMC + blOff);
     int bigLen = *(int *)((char *)s_confirmedSMC + blOff + 8);
-    if (bigBuf && bigLen == s_capturedLen) {
-      memcpy(bigBuf, s_capturedExpression,
+    if (bigBuf && bigBuf == SMCActiveState()->capturedBuffer && bigLen == s_capturedLen) {
+      memcpy(bigBuf, s_capturedExpression.data(),
              bigLen * sizeof(SMCMorphBoneEntry));
       Log("[SMC] BigList restored (%d entries)", bigLen);
     }
@@ -1050,7 +1088,7 @@ static void SMCRestoreBigList() {
 static void SMCReleaseFreeze() {
   poser_gaze::Release(true,nullptr,SMCGazeContext());
   SMCAutomation().release();
-  if (s_wasFrozen && CharAnimatorAlive()) SMCRestoreBigList();
+  if (s_wasFrozen && UnityObjAlive(SMCAnimator())) SMCRestoreBigList();
   s_wasFrozen=false;
 }
 
@@ -1091,15 +1129,13 @@ static void ResolveSMCMouthShapes(void *smcBase) {
       Log("[SMC] Null pointers in hashmap");
       return;
     }
-    int valStride = (int)(((uintptr_t)keys - (uintptr_t)values) /
-                          keyCapacity);
-    if (valStride < 8 || valStride > 200) {
-      Log("[SMC] Invalid valStride=%d", valStride);
+    // Key storage is cache-line aligned. Its distance from the values is not
+    // the element stride; use the verified FSkeletalMorphMappingData layout.
+    if ((uintptr_t)keys < (uintptr_t)values + size_t(keyCapacity) * sizeof(SMCMorphMappingEntry)) {
+      Log("[SMC] Invalid mapping value storage: capacity=%d", keyCapacity);
       return;
     }
-    if (valStride != 40)
-      Log("[SMC] WARN: valStride=%d (expected 40), layout may differ",
-          valStride);
+    const auto *mapping = reinterpret_cast<const SMCMorphMappingEntry *>(values);
 
     for (int m = 0; m < SMC_NUM_MOUTH; m++) {
       int targetHash = s_mouthShapes[m].nameHash;
@@ -1108,16 +1144,16 @@ static void ResolveSMCMouthShapes(void *smcBase) {
       int depth = 0;
       while (entryIdx >= 0 && entryIdx < keyCapacity && depth < 100) {
         if (keys[entryIdx] == targetHash) {
-          int *vi = (int *)(values + entryIdx * valStride);
-          s_mouthShapes[m].morphId = vi[0];
-          s_mouthShapes[m].startIdx = vi[4];
-          s_mouthShapes[m].count = vi[5];
-          s_mouthShapes[m].jobStartIdx = vi[4];
-          s_mouthShapes[m].jobCount = vi[5];
+          const auto &entry = mapping[entryIdx];
+          s_mouthShapes[m].morphId = entry.id;
+          s_mouthShapes[m].startIdx = entry.boneOffset;
+          s_mouthShapes[m].count = entry.boneLen;
+          s_mouthShapes[m].jobStartIdx = entry.boneOffset;
+          s_mouthShapes[m].jobCount = entry.boneLen;
           s_mouthShapes[m].resolved = true;
           Log("[SMC] Mouth '%s': morphId=%d start=%d count=%d partType=%d",
-              s_mouthShapes[m].name, vi[0], vi[4], vi[5], vi[3]);
-          if (vi[4] < 0 || vi[4] > 10000 || vi[5] <= 0 || vi[5] > 500) {
+              s_mouthShapes[m].name, entry.id, entry.boneOffset, entry.boneLen, entry.partType);
+          if (entry.boneOffset < 0 || size_t(entry.boneOffset) > SMC_MAX_SNAPSHOT_BYTES / sizeof(SMCMorphBoneEntry) || entry.boneLen <= 0 || entry.boneLen > 500) {
             Log("[SMC] WARN: '%s' suspicious start/count, layout may differ",
                 s_mouthShapes[m].name);
             s_mouthShapes[m].resolved = false;
@@ -1157,10 +1193,10 @@ static void ResolveSMCMouthShapes(void *smcBase) {
     if (nameArr && nameArrLen > 0 && nameArrLen <= 500) {
       int resolvedTargets = 0;
       for (int e = 0; e < allocLen && e < keyCapacity; e++) {
-        int *vi = (int *)(values + e * valStride);
-        int morphId = vi[0];
-        int smcStart = vi[4];
-        int smcCount = vi[5];
+        const auto &entry = mapping[e];
+        int morphId = entry.id;
+        int smcStart = entry.boneOffset;
+        int smcCount = entry.boneLen;
         if (morphId < 0 || morphId >= nameArrLen || smcCount <= 0)
           continue;
         char nn[128] = {};
@@ -1179,7 +1215,7 @@ static void ResolveSMCMouthShapes(void *smcBase) {
               tgt.count = smcCount;
               tgt.jobStartIdx = smcStart;
               tgt.jobCount = smcCount;
-              tgt.resolved = (smcStart >= 0 && smcStart <= 10000 &&
+              tgt.resolved = (smcStart >= 0 && size_t(smcStart) <= SMC_MAX_SNAPSHOT_BYTES / sizeof(SMCMorphBoneEntry) &&
                               smcCount > 0 && smcCount <= 500);
               if (tgt.resolved) {
                 resolvedTargets++;
@@ -1210,6 +1246,24 @@ static void ResolveSMCMouthShapes(void *smcBase) {
   }
 }
 
+// Rebinding releases facial automation and gaze. Do this only from Update.
+// The morph job skips a replaced buffer until this actor is bound again.
+static void SMCRevalidateBuffer(void *param1) {
+  if (param1 && param1 == s_confirmedSMC && s_bigListCaptured) {
+    bool changed = false;
+    __try {
+      int blOff = SafeOff(s_offBigList, 0x120, "smc.bigList");
+      changed = *(void **)((char *)param1 + blOff) != SMCActiveState()->capturedBuffer ||
+                *(int *)((char *)param1 + blOff + 8) != s_capturedLen;
+    } __except (1) { changed = true; }
+    if (changed) {
+      // The core can survive replacement of its native data. Revalidate its
+      // owner and rebuild the mapping/baseline, never restore into a new array.
+      Log("[SMC] Native morph array changed; rebinding core=%p", param1);
+      SMCDropLockKeepWeights();
+    }
+  }
+}
 static void SMCSelectCandidate(void *param1) {
   if (!s_confirmedSMC && param1) {
     SMCRefreshCharBoneSnapshot();
@@ -1242,11 +1296,12 @@ static void SMCMorphJobBefore(void *param1) {
       int blOff = SafeOff(s_offBigList, 0x120, "smc.bigList");
       void *bigBuf = *(void **)((char *)param1 + blOff);
       int bigLen = *(int *)((char *)param1 + blOff + 8);
-      if (bigBuf && bigLen > 0 && bigLen == s_capturedLen) {
+      if (bigBuf && bigBuf == SMCActiveState()->capturedBuffer && bigLen > 0 && bigLen == s_capturedLen) {
         SMCMorphBoneEntry *live = (SMCMorphBoneEntry *)bigBuf;
         for (int i = 0; i < bigLen; i++) {
           live[i].deltaPosX = live[i].deltaPosY = live[i].deltaPosZ = 0;
           live[i].deltaRotX = live[i].deltaRotY = live[i].deltaRotZ = 0;
+          live[i].deltaScaleX = live[i].deltaScaleY = live[i].deltaScaleZ = 0;
         }
       }
     } __except (1) {
@@ -1261,7 +1316,7 @@ static void SMCMorphJobBefore(void *param1) {
       int blOff = SafeOff(s_offBigList, 0x120, "smc.bigList");
       void *bigBuf = *(void **)((char *)param1 + blOff);
       int bigLen = *(int *)((char *)param1 + blOff + 8);
-      if (bigBuf && bigLen > 0 && bigLen == s_capturedLen) {
+      if (bigBuf && bigBuf == SMCActiveState()->capturedBuffer && bigLen > 0 && bigLen == s_capturedLen) {
         SMCMorphBoneEntry *live = (SMCMorphBoneEntry *)bigBuf;
         for (int i = 0; i < bigLen; i++) {
           int boneID = live[i].boneID;
@@ -1273,6 +1328,7 @@ static void SMCMorphJobBefore(void *param1) {
             continue;
           live[i].deltaPosX = live[i].deltaPosY = live[i].deltaPosZ = 0;
           live[i].deltaRotX = live[i].deltaRotY = live[i].deltaRotZ = 0;
+          live[i].deltaScaleX = live[i].deltaScaleY = live[i].deltaScaleZ = 0;
         }
       }
     } __except (1) {
@@ -1299,6 +1355,9 @@ static void SMCMorphJobBefore(void *param1) {
 static void SMCMotionPublish(const SMCMotionFrame& f) {
   AcquireSRWLockExclusive(&s_motionFaceLock); s_motionFaceMailbox=f; ReleaseSRWLockExclusive(&s_motionFaceLock);
 }
+static void SMCCameraFacePublish(const SMCMotionFrame& f) {
+  AcquireSRWLockExclusive(&s_motionFaceLock);s_cameraFaceMailbox=f;ReleaseSRWLockExclusive(&s_motionFaceLock);
+}
 static void SMCMotionNeutral(void *animator) {
   SMCMotionFrame frame;frame.active=true;frame.animator=animator;frame.generation=s_faceGeneration;
   SMCMotionPublish(frame);
@@ -1313,6 +1372,7 @@ static std::vector<mmd_face_controls::Native> SMCManualCatalog() {
     int panel=!strncmp(target,"brow_",5)?1:!strncmp(target,"eye_",4)?2:!strncmp(target,"mouth_",6)?3:4;
     fixed.push_back({s_extraMorphs[i].vmdNameUtf8,5+i,panel});
   }
+  fixed.push_back({u8"照れ",blush::Channel,4});
   return fixed;
 }
 static void SMCManualPrepare() {
@@ -1320,14 +1380,18 @@ static void SMCManualPrepare() {
     s_manualFace.bind(SMCAnimator(),s_faceGeneration,s_characterProfile,SMCManualCatalog());
 }
 static bool SMCNativeChannelReady(int channel) {
+  if(channel==blush::Channel)return true; // Material capability is discovered on the game thread.
   if(channel<0||channel>=SMC_NUM_MOUTH+s_extraMorphCount||!s_boneMapReady)return false;
   if(channel<SMC_NUM_MOUTH)return s_mouthResolved&&s_mouthShapes[channel].resolved&&s_mouthShapes[channel].jobCount>0;
   const auto &m=s_extraMorphs[channel-SMC_NUM_MOUTH];
-  for(int i=0;i<m.targetCount;++i)if(m.targets[i].resolved&&m.targets[i].count>0)return true;
-  return false;
+  // A bilateral expression is one channel, not a best-effort collection of
+  // sides. Single-eye channels still require only their one authored target.
+  for(int i=0;i<m.targetCount;++i)if(!m.targets[i].resolved||m.targets[i].count<=0)return false;
+  return m.targetCount>0;
 }
 // 0 unavailable, 1 character calibration, 2 optional fixed mapping.
 static int SMCManualSource(const mmd_face_controls::Control &control) {
+  if(control.native==blush::Channel)return 2;
   int id=control.morph;
   if(s_manualFace.profile&&s_manualFace.profile==s_characterProfile&&s_characterBinding.ready&&
       s_characterBindingGeneration==s_faceGeneration&&id>=0&&id<int(s_characterBinding.usable.size())&&s_characterBinding.usable[id])return 1;
@@ -1343,17 +1407,19 @@ static SMCMotionFrame SMCManualFrame() {
     const auto &c=s_manualFace.controls[i];float value=s_manualFace.weights[i];
     int source=SMCManualSource(c);
     if(source==1)frame.expressions[c.morph]=value;
-    if(source==2)frame.fallbackWeights[c.native]=face_geometry::Clamp(frame.fallbackWeights[c.native]+value,0,1);
+    if(source==2) {
+      auto &weight=c.native==blush::Channel?frame.weights[c.native]:frame.fallbackWeights[c.native];
+      weight=face_geometry::Clamp(weight+value,0,1);
+    }
   }
   return frame;
 }
 
 static void *__fastcall HookedSMCMorphJob(void *result, void *smc, uint32_t count,
                                         void *dependency, void *method) {
-  if (RuntimeClosing()) return s_origMorphJob?s_origMorphJob(result,smc,count,dependency,method):result;
+  if (RuntimeClosing() || poser_close::Closing()) return s_origMorphJob?s_origMorphJob(result,smc,count,dependency,method):result;
   std::unique_lock<std::recursive_mutex> lock(g_poseMutex, std::try_to_lock);
-  if (!RuntimeClosing() && poser_agreement::Allowed() && g_editorEnabled.load() && lock.owns_lock() &&
-      !CharacterSwitchInProgress() && !CharacterSelectionPending())
+    if (!RuntimeClosing() && !poser_close::Closing() && poser_agreement::Allowed() && lock.owns_lock() && !CharacterSwitchInProgress())
     { SMCActorScope actor(SMCFindActor(smc)); SMCMorphJobBefore(smc); }
   // Returning explicitly preserves RAX across the lock destructor as well as
   // busy/switching paths; a tail-call accidentally preserving RAX is insufficient.
@@ -1364,21 +1430,29 @@ static void *__fastcall HookedSMCMorphJob(void *result, void *smc, uint32_t coun
 // GUI and SMC callbacks already share g_poseMutex. A short renewable preview
 // never overwrites the playback mailbox or the user's manual expression.
 static void SMCClearBindingPreview() {
-  s_activeSMC->bindingPreview.active=false;s_activeSMC->bindingPreviewDeadline=0;
+  SMCActiveState()->bindingPreview.active=false;SMCActiveState()->bindingPreviewDeadline=0;
 }
 static void SMCShowBindingPreview(const SMCMotionFrame &frame) {
   if(!SMCFrozen()||frame.animator!=SMCAnimator()||frame.generation!=s_faceGeneration)return;
-  s_activeSMC->bindingPreview=frame;s_activeSMC->bindingPreviewDeadline=GetTickCount64()+300;
+  SMCActiveState()->bindingPreview=frame;SMCActiveState()->bindingPreviewDeadline=GetTickCount64()+300;
 }
 static bool SMCBindingPreviewCurrent(ULONGLONG now) {
-  const auto &p=s_activeSMC->bindingPreview;
-  bool valid=p.active&&now<s_activeSMC->bindingPreviewDeadline&&SMCFrozen()&&
+  const auto &p=SMCActiveState()->bindingPreview;
+  bool valid=p.active&&now<SMCActiveState()->bindingPreviewDeadline&&SMCFrozen()&&
     p.animator==SMCAnimator()&&p.generation==s_faceGeneration&&p.profile==s_characterProfile;
   if(!valid)SMCClearBindingPreview();
   return valid;
 }
+static void SMCReadMotion(SMCMotionFrame &out,bool includeCamera=false) {
+  AcquireSRWLockShared(&s_motionFaceLock);
+  out=s_motionFaceMailbox;
+  if(!SMCFrameMatches(out) && SMCFrameMatches(SMCActiveState()->interactionFaceMailbox))
+    out=SMCActiveState()->interactionFaceMailbox;
+  if(includeCamera && !SMCFrameMatches(out))out=s_cameraFaceMailbox;
+  ReleaseSRWLockShared(&s_motionFaceLock);
+}
 static void SMCMotionConsume() {
-  AcquireSRWLockShared(&s_motionFaceLock); s_motionFaceCurrent=s_motionFaceMailbox; ReleaseSRWLockShared(&s_motionFaceLock);
+  SMCReadMotion(s_motionFaceCurrent,true);
   if(s_mmdFaceMode)SMCManualPrepare();
   // Explicit VMD expressions take priority. The manual face remains available
   // after Stop and while the panel is hidden; it never publishes into the VMD mailbox.
@@ -1386,7 +1460,7 @@ static void SMCMotionConsume() {
     s_motionFaceCurrent=SMCManualFrame();
   if(SMCBindingPreviewCurrent(GetTickCount64())) {
     const auto underlying=s_motionFaceCurrent;
-    s_motionFaceCurrent=s_activeSMC->bindingPreview;
+    s_motionFaceCurrent=SMCActiveState()->bindingPreview;
     // Testing a face label must not replace authored eye direction or gaze.
     s_motionFaceCurrent.gazeCamera=underlying.gazeCamera;s_motionFaceCurrent.gazeStrength=underlying.gazeStrength;
     for(int e=0;e<2;++e) {
@@ -1400,6 +1474,7 @@ static void SMCMotionConsume() {
   if(s_motionFaceSaved && (!active || s_motionSavedCore!=s_smcCore || s_motionSavedGeneration!=s_faceGeneration)) {
     if(s_motionSavedCore==s_smcCore && s_motionSavedGeneration==s_faceGeneration) {
       s_driving=s_motionSavedDriving; s_driveBaseReady=s_motionSavedBaseReady;
+      if(!s_driving)SMCRestoreBigList();
       memcpy(s_driveBase,s_motionSavedBase,sizeof(s_driveBase));
       for(int i=0;i<SMC_NUM_MOUTH;i++)s_mouthWeights[i]=s_motionSavedWeights[i];
       for(int i=0;i<s_extraMorphCount;i++)s_extraMorphs[i].weight=s_extraMorphs[i].prevWeight=s_motionSavedWeights[i+SMC_NUM_MOUTH];
@@ -1493,7 +1568,7 @@ static void SMCGazeBind(Vec3 origin,const std::vector<void *> &parents) {
   SMCGazeContext().binding=b;
   Log("[GAZE] neutral eyes ready=%d optical=%d generation=%llu",b.basis.ready,b.opticalReady,(unsigned long long)b.generation);
 }
-static void SMCGazeTick(const SMCMotionFrame *sample=nullptr) {
+static void SMCGazeTick(const SMCMotionFrame *sample=nullptr,bool afterCamera=false,double now=FrameNow()) {
   auto &gaze=SMCGazeContext();
   const auto &motion=sample?*sample:s_motionFaceCurrent;
   const bool motionValid=motion.active&&motion.animator==SMCAnimator()&&motion.generation==s_faceGeneration;
@@ -1513,21 +1588,53 @@ static void SMCGazeTick(const SMCMotionFrame *sample=nullptr) {
   if(motionValid&&motion.gazeCamera) {
     settings.mode=eye_gaze::Mode::Camera;settings.strength=motion.gazeStrength;
   }
-  poser_gaze::Update(SMCFrozen()&&s_faceBonesCaptured&&!s_captureNeutral&&s_smcOwnershipVerified,
-                     s_faceGeneration,haveFallback?fallback:nullptr,gaze,SMCAnimator(),&settings);
+  const bool allowed=SMCFrozen()&&s_faceBonesCaptured&&!s_captureNeutral&&s_smcOwnershipVerified;
+  poser_gaze::Update(allowed,s_faceGeneration,haveFallback?fallback:nullptr,gaze,SMCAnimator(),&settings,now);
+  // A busy SMC callback runs the game's update without restoring the MMD pose.
+  // At camera completion restore only keyed eyes from this actor's latest frame.
+  if(afterCamera&&allowed&&motionValid&&settings.mode==eye_gaze::Mode::Follow&&
+     gaze.binding.owner==motion.animator&&gaze.binding.generation==motion.generation&&
+     !CharacterSwitchInProgress()&&!poser_close::Closing())
+    for(int e=0;e<2;++e)
+      if(motion.eyeDriven[e]&&motion.eyes[e]&&motion.eyes[e]==gaze.binding.eyes[e])
+        poser_gaze::Write(motion.eyes[e],motion.eyeRotation[e]);
+}
+static void SMCBlushTick() {
+  if(poser_close::Closing()||!poser_blush::enabled){poser_blush::RestoreAll();return;}
+  std::vector<poser_blush::Request> requests;
+  auto collect=[&](SMCActorState *actor) {
+    SMCActorScope scope(actor);SMCMotionFrame sample;
+    SMCReadMotion(sample);
+    auto valid=[&](const SMCMotionFrame &f){return f.active&&f.animator==SMCAnimator()&&f.generation==s_faceGeneration;};
+    bool playback=valid(sample);if(!playback)sample=SMCManualFrame();
+    if(SMCBindingPreviewCurrent(GetTickCount64()))sample=SMCActiveState()->bindingPreview;
+    poser_blush::Request r;r.owner=SMCAnimator();r.root=SMCRoot();
+    r.key=s_characterProfile?s_characterProfile->key:SMCGazeContext().modelKey;
+    r.active=valid(sample);r.value=(std::max)(sample.weights[blush::Channel],sample.fallbackWeights[blush::Channel]);r.master=sample.settings.strength;
+    if(actor==&s_editorSMC&&poser_blush::previewEnabled) {
+      if(poser_blush::previewActor!=r.owner||poser_blush::previewModel!=r.key||!SMCFrozen())poser_blush::previewEnabled=false;
+      else if(!playback){r.active=true;r.value=poser_blush::preview;r.master=1;}
+    }
+    if(r.owner)requests.push_back(r);
+  };
+  collect(&s_editorSMC);for(auto actor:s_squadSMC)if(actor&&actor!=&s_editorSMC)collect(actor);
+  poser_blush::Tick(requests,double(GetTickCount64())*.001);
 }
 static void SMCGazeCameraTick(void *camera) {
-  poser_gaze::SetCamera(camera);
-  auto apply=[](SMCActorState *actor) {
+  const bool freshCamera=poser_gaze::SetCamera(camera);
+  const double now=freshCamera?poser_gaze::cameraTime:FrameNow();
+  auto apply=[now](SMCActorState *actor) {
     SMCActorScope scope(actor);
     // A body sample may have been published since this actor's SMC Update.
     // Camera callbacks must not reinstate the preceding frame's lock/settings.
     SMCMotionFrame sample;
-    AcquireSRWLockShared(&s_motionFaceLock);sample=s_motionFaceMailbox;ReleaseSRWLockShared(&s_motionFaceLock);
-    SMCGazeTick(&sample);
+    SMCReadMotion(sample);
+    SMCGazeTick(&sample,true,now);
   };
   apply(&s_editorSMC);
+  for(const auto &entry:s_retainedSMC)if(entry.second!=&s_editorSMC)apply(entry.second);
   for(auto actor:s_squadSMC)if(actor&&actor!=&s_editorSMC)apply(actor);
+  SMCBlushTick();
 }
 static void SMCFaceBind() {
   if(!s_faceBonesCaptured||s_captureNeutral||s_faceBoneCount<=0||
@@ -1577,7 +1684,7 @@ static void SMCFaceBind() {
         }
         nodes[i].parentNeutral=it->second;
       }
-      scales[i]=SMCFaceScale(t);
+      scales[i]=s_faceRestPose[i].scale;
     }
     std::vector<int> state(count,0);
     std::function<bool(int)> visit=[&](int i) {
@@ -1605,8 +1712,12 @@ static void SMCFaceBind() {
   } catch(...) {s_faceNodes.clear();s_characterBinding={};s_faceHierarchy={};Log("[FACE] neutral binding failed");}
 }
 static void SMCFaceSelectProfile(std::shared_ptr<const character_face::Profile> profile,const std::string &model) {
-  auto &gaze=SMCGazeContext();gaze.modelKey=character_face::ModelKey(model);
-  if(profile==s_characterProfile&&model==s_characterModel&&s_characterBindingGeneration==s_faceGeneration)return;
+  auto &gaze=SMCGazeContext();
+  if(profile==s_characterProfile&&model==s_characterModel&&s_characterBindingGeneration==s_faceGeneration) {
+    if(gaze.modelKey.empty()&&!model.empty())gaze.modelKey=character_face::ModelKey(model);
+    return;
+  }
+  gaze.modelKey=character_face::ModelKey(model);
   s_characterProfile=std::move(profile);s_characterModel=model;s_characterBinding={};
   if(!s_faceHierarchy.ready){s_characterBindingGeneration=0;return;}
   s_characterBindingGeneration=s_faceGeneration;
@@ -1628,26 +1739,24 @@ static bool SMCMotionActive() {
 // Same fixed EIEM channel table as the manual SMC panel. Normalize the raw
 // vowel mix first, then apply regional strength to the resulting bone deltas;
 // otherwise 200% mouth strength would be normalized back to 100%.
-struct SMCMotionNativeDelta {Vec3 position,rotation;};
-using SMCMotionNativeDeltaArray=std::array<SMCMotionNativeDelta,SMC_MAX_FACE_BONES>;
 static bool SMCMotionNativeDeltas(const float *weights,SMCMotionNativeDeltaArray &deltas) {
   if(!s_boneMapReady||s_boneIDMapCount<=0||s_capturedLen<=0||!s_mouthResolved)return false;
   __try {
     float total=0;for(int c=0;c<SMC_NUM_MOUTH;++c)total+=face_geometry::Clamp(weights[c],0,1);
     float norm=1.f/(std::max)(1.f,total);
-    Vec3 positions[SMC_MAX_FACE_BONES]={},rotations[SMC_MAX_FACE_BONES]={};
+    Vec3 positions[SMC_MAX_FACE_BONES]={},rotations[SMC_MAX_FACE_BONES]={},scales[SMC_MAX_FACE_BONES]={};
     for(int c=0;c<SMC_NUM_MOUTH+s_extraMorphCount;++c) {
       bool mouth=c<SMC_NUM_MOUTH;
       float weight=face_geometry::Clamp(weights[c],0,1)*(mouth?norm:1.f);
-      if(weight<.001f||(!mouth&&!s_extraMorphsResolved))continue;
+      if(weight<.001f||(!mouth&&(!s_extraMorphsResolved||!SMCNativeChannelReady(c))))continue;
       int targets=mouth?1:s_extraMorphs[c-SMC_NUM_MOUTH].targetCount;
       for(int t=0;t<targets;++t) {
-        int start,count;bool eye=false;
+        int start,count;
         if(mouth) {start=s_mouthShapes[c].jobStartIdx;count=s_mouthShapes[c].jobCount;}
         else {
           const auto &target=s_extraMorphs[c-SMC_NUM_MOUTH].targets[t];
           if(!target.resolved)continue;
-          start=target.startIdx;count=target.count;eye=strncmp(target.endfieldName,"eye_",4)==0;
+          start=target.startIdx;count=target.count;
         }
         if(start<0||count<0||start>s_capturedLen||count>s_capturedLen-start)continue;
         for(int j=start;j<start+count;++j) {
@@ -1657,8 +1766,10 @@ static bool SMCMotionNativeDeltas(const float *weights,SMCMotionNativeDeltaArray
           Vec3 p{entry.deltaPosX,entry.deltaPosY,entry.deltaPosZ},r{entry.deltaRotX,entry.deltaRotY,entry.deltaRotZ};
           if(!std::isfinite(Len(p))||fabsf(p.x)>1||fabsf(p.y)>1||fabsf(p.z)>1)continue;
           positions[i]=positions[i]+p*weight;
-          if(!eye&&std::isfinite(Len(r))&&(!mouth||(fabsf(r.x)<30&&fabsf(r.y)<30&&fabsf(r.z)<30)))
+          if(std::isfinite(Len(r))&&Len(r)<10000)
             rotations[i]=rotations[i]+r*weight;
+          Vec3 scale{entry.deltaScaleX,entry.deltaScaleY,entry.deltaScaleZ};
+          if(std::isfinite(Len(scale))&&Len(scale)<16)scales[i]=scales[i]+scale*weight;
         }
       }
     }
@@ -1667,22 +1778,86 @@ static bool SMCMotionNativeDeltas(const float *weights,SMCMotionNativeDeltaArray
       // Preserve Euler increments until regional strength is applied, as in
       // the original game mapping (not a quaternion component scale).
       deltas[i].rotation=rotations[i];
+      deltas[i].scale=scales[i];
     }
     return true;
   } __except(1) {return false;}
+}
+static void SMCApplyNativeDelta(int i,const SMCMotionNativeDelta &delta,float amount,face_mixing::Transform &pose,
+                                const interaction_face::Neutral *replacement) {
+  pose.position=pose.position+delta.position*amount;
+  const auto rotation=replacement?face_native::Correction(SMCActiveState()->nativeReference[i],
+      replacement->hierarchy.rest[i].rotation,delta.rotation*amount):SMCNativeCorrection(i,delta.rotation*amount);
+  pose.rotation=NormQ(rotation*pose.rotation);
+  const auto neutral=replacement?replacement->hierarchy.scale[i]:s_faceRestPose[i].scale;
+  auto scale=face_native::AddScale(face_native::Product(neutral,pose.scale),delta.scale*amount);
+  pose.scale=face_native::Ratio(scale,neutral);
+}
+static const face_eyelid::Limits &SMCEyelidLimits(bool characterReady,bool native,bool mixed) {
+  auto &cache=SMCActiveState()->eyelids;
+  const auto &replacement=s_motionFaceCurrent.interactionNeutral;
+  const auto &hierarchy=replacement?replacement->hierarchy:s_faceHierarchy;
+  const auto &binding=replacement?replacement->binding:s_characterBinding;
+  // Native target ranges can become available after the neutral hierarchy.
+  // Check metadata only, never rescan expression entries each frame.
+  uint64_t signature=uint64_t(s_capturedLen)*1099511628211ull+uint64_t(s_boneIDMapCount);
+  signature=signature*131+s_boneMapReady;signature=signature*131+s_extraMorphsResolved;
+  signature=signature*131+s_mouthResolved;
+  for(int c=0;c<s_extraMorphCount;++c)for(int t=0;t<s_extraMorphs[c].targetCount;++t) {
+    const auto &v=s_extraMorphs[c].targets[t];
+    signature=signature*131+v.resolved;signature=signature*131+v.startIdx;signature=signature*131+v.count;
+  }
+  if(cache.generation!=s_faceGeneration||cache.signature!=signature||cache.profile!=s_characterProfile.get()||
+      cache.characterReady!=characterReady||cache.interactionNeutral!=replacement) {
+    cache.generation=s_faceGeneration;cache.signature=signature;cache.profile=s_characterProfile.get();
+    cache.characterReady=characterReady;
+    cache.interactionNeutral=replacement;
+    cache.character=cache.native=face_eyelid::Bind(hierarchy,replacement?replacement->nodes:s_faceNodes);
+    if(characterReady) {
+      std::array<float,character_face::MaxMorphs> weights{};
+      for(int i=0;i<int(s_characterProfile->morphs.size());++i)if(binding.usable[i]) {
+        const auto &m=s_characterProfile->morphs[i];
+        bool eye=false;for(const auto &d:m.deltas)if(face_eyelid::Side(s_characterProfile->bones[d.bone].name)>=0){eye=true;break;}
+        if(!eye)continue;
+        weights[i]=1;face_mixing::Pose pose;
+        if(character_face::Evaluate(*s_characterProfile,binding,hierarchy,weights,1,pose))
+          face_eyelid::Include(cache.character,hierarchy,pose);
+        weights[i]=0;
+      }
+    }
+    for(int c=0;c<s_extraMorphCount;++c) {
+      bool eye=false;for(int t=0;t<s_extraMorphs[c].targetCount;++t)
+        eye|=!strncmp(s_extraMorphs[c].targets[t].endfieldName,"eye_",4);
+      if(!eye)continue;
+      float weights[SMC_MAX_SLIDERS]={};weights[SMC_NUM_MOUTH+c]=1;
+      SMCMotionNativeDeltaArray deltas{};
+      if(!SMCMotionNativeDeltas(weights,deltas))continue;
+      auto pose=hierarchy.rest;
+      for(int i=0;i<hierarchy.count;++i)SMCApplyNativeDelta(i,deltas[i],1,pose[i],replacement.get());
+      face_eyelid::Include(cache.native,hierarchy,pose);
+    }
+    cache.combined=face_eyelid::Merge(cache.character,cache.native);
+  }
+  return mixed?cache.combined:native?cache.native:cache.character;
 }
 static void SMCMotionEvaluate() {
   s_faceBoneEvalOk=false;
   if(!SMCMotionActive()||!s_faceBonesCaptured||s_captureNeutral)return;
   const auto &frame=s_motionFaceCurrent;const auto &settings=frame.settings;
+  const auto *replacement=frame.interactionNeutral.get();
+  const auto &hierarchy=replacement?replacement->hierarchy:s_faceHierarchy;
+  const auto &binding=replacement?replacement->binding:s_characterBinding;
+  if(replacement && (!frame.interaction || frame.profile!=s_characterProfile ||
+      s_characterBindingGeneration!=s_faceGeneration || hierarchy.count!=s_faceBoneCount)) return;
   face_mixing::Pose rest;
   SMCMotionNativeDeltaArray nativeDeltas{},fallbackDeltas{};
-  for(int i=0;i<s_faceBoneCount;++i) {
+  if(replacement)rest=hierarchy.rest;
+  else for(int i=0;i<s_faceBoneCount;++i) {
     const auto &v=s_faceRestPose[i];rest[i]={{v.px,v.py,v.pz},{v.rx,v.ry,v.rz,v.rw}};
   }
   if(settings.uses(face_mixing::Driver::Game))SMCMotionNativeDeltas(frame.weights,nativeDeltas);
   if(settings.fallback&&settings.uses(face_mixing::Driver::Character))SMCMotionNativeDeltas(frame.fallbackWeights,fallbackDeltas);
-  bool characterReady=frame.profile&&frame.profile==s_characterProfile&&s_characterBinding.ready&&
+  bool characterReady=frame.profile&&frame.profile==s_characterProfile&&binding.ready&&
       s_characterBindingGeneration==s_faceGeneration;
   std::array<face_mixing::Pose,face_mixing::RegionCount> complete;
   bool identical=true;
@@ -1694,27 +1869,36 @@ static void SMCMotionEvaluate() {
     complete[r]=rest;
     if(settings.driver[r]==face_mixing::Driver::Disabled)continue;
     if(settings.driver[r]==face_mixing::Driver::Character&&characterReady)
-      if(!character_face::Evaluate(*frame.profile,s_characterBinding,s_faceHierarchy,frame.expressions,amount,complete[r]))return;
+      if(!character_face::Evaluate(*frame.profile,binding,hierarchy,frame.expressions,amount,complete[r]))return;
     const auto &deltas=settings.driver[r]==face_mixing::Driver::Game?nativeDeltas:fallbackDeltas;
-    for(int i=0;i<s_faceBoneCount;++i) {
-      const auto &d=deltas[i];complete[r][i].position=complete[r][i].position+d.position*amount;
-      complete[r][i].rotation=NormQ(Quat::FromEulerDeg(d.rotation*amount)*complete[r][i].rotation);
-    }
+    for(int i=0;i<s_faceBoneCount;++i)SMCApplyNativeDelta(i,deltas[i],amount,complete[r][i],replacement);
   }
   face_mixing::Pose output;
   if(identical)output=complete[0];
   else {
     auto fallback=rest;float amount=settings.amount(-1);
-    for(int i=0;i<s_faceBoneCount;++i) {
-      fallback[i].position=rest[i].position+nativeDeltas[i].position*amount;
-      fallback[i].rotation=NormQ(Quat::FromEulerDeg(nativeDeltas[i].rotation*amount)*rest[i].rotation);
-    }
-    if(!face_mixing::Compose(s_faceHierarchy,complete,fallback,output))return;
+    for(int i=0;i<s_faceBoneCount;++i)SMCApplyNativeDelta(i,nativeDeltas[i],amount,fallback[i],replacement);
+    if(!face_mixing::Compose(hierarchy,complete,fallback,output))return;
+  }
+  const auto eyeDriver=settings.driver[face_mixing::Eyes];
+  if(eyeDriver!=face_mixing::Driver::Disabled&&hierarchy.ready) {
+    bool native=eyeDriver==face_mixing::Driver::Game||!characterReady,mixed=false;
+    if(!native&&settings.fallback)for(int i=0;i<hierarchy.count;++i)
+      if(hierarchy.region[i]==face_mixing::Eyes&&Len(fallbackDeltas[i].position)>1e-8f){mixed=true;break;}
+    face_eyelid::Apply(SMCEyelidLimits(characterReady,native,mixed),hierarchy,output);
   }
   memcpy(s_faceBones,s_faceRestPose,sizeof(s_faceBones));
+  bool moved=false;
   for(int i=0;i<s_faceBoneCount;++i) {
     const auto &v=output[i];auto &bone=s_faceBones[i];bone.px=v.position.x;bone.py=v.position.y;bone.pz=v.position.z;
+    if(frame.interaction && !moved)
+      moved=Len(v.position-rest[i].position)>1.e-5f || Quat::Angle(v.rotation,rest[i].rotation)>.001f;
     bone.rx=v.rotation.x;bone.ry=v.rotation.y;bone.rz=v.rotation.z;bone.rw=v.rotation.w;
+    bone.scale=face_native::Product(replacement?hierarchy.scale[i]:s_faceRestPose[i].scale,v.scale);
+  }
+  if(frame.interaction) {
+    ++SMCActiveState()->interactionEvaluations;
+    if(moved)++SMCActiveState()->interactionMoving;
   }
   s_faceBoneEvalOk=true;
 }
@@ -1733,7 +1917,6 @@ static void SMCWriteTouchedBones() {
             Invoke(g_transform_set_localRotation,s_faceBones[i].transform,args);
           motionEye=true;break;
         }
-      if(motionEye)continue;
       // This hook runs on the game's SMC thread. Automatic facial writes must
       // not invoke the editor's manual-write observers: those traverse and edit
       // the GUI-owned humanoid/accessory vectors while Stop can replace them.
@@ -1742,8 +1925,10 @@ static void SMCWriteTouchedBones() {
       Quat q{s_faceBones[i].rx,s_faceBones[i].ry,s_faceBones[i].rz,s_faceBones[i].rw};
       void *pp[] = {&p};
       void *qp[] = {&q};
+      void *sp[] = {&s_faceBones[i].scale};
       Invoke(g_transform_set_localPosition,s_faceBones[i].transform,pp);
-      Invoke(g_transform_set_localRotation,s_faceBones[i].transform,qp);
+      if(!motionEye)Invoke(g_transform_set_localRotation,s_faceBones[i].transform,qp);
+      if(g_transform_set_localScale)Invoke(g_transform_set_localScale,s_faceBones[i].transform,sp);
     }
   } __except (1) {
   }
@@ -1755,6 +1940,7 @@ static void __fastcall SMCUpdateBody(void *__this, float deltaTime,
                                        void *methodInfo) {
   // A paused/photo actor may not schedule a new morph job immediately after
   // switching. Its Update can identify the same exact bone owner as the job.
+  SMCRevalidateBuffer(__this);
   SMCSelectCandidate(__this);
   if (!s_smcCore) {
     if (s_confirmedSMC && __this == s_confirmedSMC) {
@@ -1845,7 +2031,7 @@ static void __fastcall SMCUpdateBody(void *__this, float deltaTime,
 
   // 冻结瞬间：保住当前表情。用上一帧（未冻结）的脸反解成滑条权重，
   // 拟合不出来的部分折进基准位姿 —— 冻结不当场改变脸，滑条也仍是"相对默认值"。
-  if (!SMCFrozen()) {
+  if (!SMCBaseFrozen()) {
     s_holdApplied = false;
   } else if (s_faceBonesCaptured && s_driveBaseReady && !s_holdApplied &&
              !s_captureNeutral) {
@@ -1863,38 +2049,19 @@ static void __fastcall SMCUpdateBody(void *__this, float deltaTime,
       int biOff = SafeOff(s_offBoneIDToIdx, 0xE0, "smc.boneIDToIdx");
       void *buf = *(void **)((char *)__this + biOff);
       int len = *(int *)((char *)__this + biOff + 8);
-      if (buf && len > 0 && len < 500) {
+      if (buf && len > 0 && len <= SMC_BONE_MAP_SIZE) {
         int *data = (int *)buf;
-        bool allNeg = true;
-        for (int i = 0; i < 8 && i < len * 2; i++) {
-          if (data[i] != -1) {
-            allNeg = false;
-            break;
-          }
-        }
         int mapped = 0;
-        if (!allNeg) { // 成对数组：boneID, arrIdx
-          for (int i = 0; i < len; i++) {
-            int boneID = data[i * 2];
-            int arrIdx = data[i * 2 + 1];
-            if (boneID >= 0 && boneID < SMC_BONE_MAP_SIZE && arrIdx >= 0 &&
-                arrIdx < SMC_MAX_FACE_BONES) {
-              s_boneIDToIdx[boneID] = arrIdx;
-              mapped++;
-            }
-          }
-        } else { // 扁平查找数组：idx → arrIdx
-          for (int i = 0; i < len; i++) {
-            if (data[i] >= 0 && data[i] < SMC_MAX_FACE_BONES) {
-              s_boneIDToIdx[i] = data[i];
-              mapped++;
-            }
+        // m_boneIDToIdx is NativeArray<int>, indexed by avatar bone ID.
+        // Looking for a non-negative prefix must not reinterpret it as pairs.
+        for(int i=0;i<len&&i<SMC_BONE_MAP_SIZE;++i) {
+          if(data[i]>=0&&data[i]<s_faceBoneCount) {
+            s_boneIDToIdx[i]=data[i];++mapped;
           }
         }
         s_boneIDMapCount = mapped;
         s_boneMapReady = (mapped > 0);
-        Log("[SMC] Bone map: mapped %d bones (%s)", mapped,
-            allNeg ? "flat" : "pair");
+        Log("[SMC] Bone map: mapped %d bones (avatar ID lookup)", mapped);
         if (!s_boneMapReady) {
           if (s_offAllMorphBoneDirty > 0)
             *(bool *)((char *)__this + s_offAllMorphBoneDirty) = true;
@@ -1908,127 +2075,22 @@ static void __fastcall SMCUpdateBody(void *__this, float deltaTime,
   SMCMotionConsume();
   s_faceBoneEvalOk=false;
   if(SMCMotionActive())SMCMotionEvaluate();
-  // 按面板权重累加 morph 增量到静息位姿
-  else if (s_driving && s_boneMapReady && s_boneIDMapCount > 0 &&
-      s_capturedLen > 0 && s_mouthResolved) {
-    s_faceBoneEvalOk = false;
-    __try {
-      float totalMouth = 0;
-      for (int s = 0; s < SMC_NUM_MOUTH; s++)
-        totalMouth += s_mouthWeights[s];
-      if (totalMouth > 1.0f) {
-        float scale = 1.0f / totalMouth;
-        for (int s = 0; s < SMC_NUM_MOUTH; s++)
-          s_mouthWeights[s] *= scale;
+  else if(s_driving) {
+    float weights[SMC_MAX_SLIDERS]={};
+    for(int i=0;i<SMC_NUM_MOUTH;++i)weights[i]=s_mouthWeights[i];
+    for(int i=0;i<s_extraMorphCount;++i)weights[SMC_NUM_MOUTH+i]=s_extraMorphs[i].weight;
+    SMCMotionNativeDeltaArray deltas{};
+    if(SMCMotionNativeDeltas(weights,deltas)) {
+      const auto *base=s_driveBaseReady?s_driveBase:s_faceRestPose;
+      memcpy(s_faceBones,base,sizeof(s_faceBones));
+      for(int i=0;i<s_faceBoneCount;++i) {
+        auto &v=s_faceBones[i];const auto &d=deltas[i];
+        v.px+=d.position.x;v.py+=d.position.y;v.pz+=d.position.z;
+        auto q=NormQ(SMCNativeCorrection(i,d.rotation)*Quat{v.rx,v.ry,v.rz,v.rw});
+        v.rx=q.x;v.ry=q.y;v.rz=q.z;v.rw=q.w;
+        v.scale=face_native::AddScale(v.scale,d.scale);
       }
-
-      const SMCFaceBone *basePose = s_driveBaseReady ? s_driveBase : s_faceRestPose;
-      memcpy(s_faceBones, basePose, sizeof(s_faceBones));
-      float deltaPosAccum[SMC_MAX_FACE_BONES][3] = {};
-      float deltaRotAccum[SMC_MAX_FACE_BONES][3] = {};
-      memset(s_faceBoneTouched, 0, sizeof(s_faceBoneTouched));
-      int applied = 0;
-
-      for (int s = 0; s < SMC_NUM_MOUTH; s++) {
-        float w = s_mouthWeights[s];
-        if (w < 0.001f)
-          continue;
-        int start = s_mouthShapes[s].jobStartIdx;
-        int cnt = s_mouthShapes[s].jobCount;
-        if (start < 0 || start + cnt > s_capturedLen)
-          continue;
-        for (int i = start; i < start + cnt; i++) {
-          const SMCMorphBoneEntry &e = s_capturedExpression[i];
-          int arrIdx =
-              (e.boneID >= 0 && e.boneID < SMC_BONE_MAP_SIZE)
-                  ? s_boneIDToIdx[e.boneID]
-                  : -1;
-          if (arrIdx < 0 || arrIdx >= s_faceBoneCount)
-            continue;
-          if (fabsf(e.deltaPosX) > 1.0f || fabsf(e.deltaPosY) > 1.0f ||
-              fabsf(e.deltaPosZ) > 1.0f)
-            continue;
-          deltaPosAccum[arrIdx][0] += e.deltaPosX * w;
-          deltaPosAccum[arrIdx][1] += e.deltaPosY * w;
-          deltaPosAccum[arrIdx][2] += e.deltaPosZ * w;
-          if (fabsf(e.deltaRotX) < 30.0f && fabsf(e.deltaRotY) < 30.0f &&
-              fabsf(e.deltaRotZ) < 30.0f) {
-            deltaRotAccum[arrIdx][0] += e.deltaRotX * w;
-            deltaRotAccum[arrIdx][1] += e.deltaRotY * w;
-            deltaRotAccum[arrIdx][2] += e.deltaRotZ * w;
-          }
-          s_faceBoneTouched[arrIdx] = true;
-          applied++;
-        }
-      }
-
-      if (s_extraMorphsResolved) {
-        for (int em = 0; em < s_extraMorphCount; em++) {
-          float w = s_extraMorphs[em].weight;
-          if (w < 0.001f)
-            continue;
-          for (int t = 0; t < s_extraMorphs[em].targetCount; t++) {
-            const SMCExtraTarget &tgt = s_extraMorphs[em].targets[t];
-            if (!tgt.resolved || tgt.startIdx < 0 ||
-                tgt.startIdx + tgt.count > s_capturedLen)
-              continue;
-            bool isEyeMorph = (strncmp(tgt.endfieldName, "eye_", 4) == 0);
-            for (int i = tgt.startIdx; i < tgt.startIdx + tgt.count; i++) {
-              const SMCMorphBoneEntry &e = s_capturedExpression[i];
-              int arrIdx =
-                  (e.boneID >= 0 && e.boneID < SMC_BONE_MAP_SIZE)
-                      ? s_boneIDToIdx[e.boneID]
-                      : -1;
-              if (arrIdx < 0 || arrIdx >= s_faceBoneCount)
-                continue;
-              if (fabsf(e.deltaPosX) > 1.0f || fabsf(e.deltaPosY) > 1.0f ||
-                  fabsf(e.deltaPosZ) > 1.0f)
-                continue;
-              deltaPosAccum[arrIdx][0] += e.deltaPosX * w;
-              deltaPosAccum[arrIdx][1] += e.deltaPosY * w;
-              deltaPosAccum[arrIdx][2] += e.deltaPosZ * w;
-              if (!isEyeMorph) { // 眼部 morph 只做位移，避免眼珠旋转打架
-                deltaRotAccum[arrIdx][0] += e.deltaRotX * w;
-                deltaRotAccum[arrIdx][1] += e.deltaRotY * w;
-                deltaRotAccum[arrIdx][2] += e.deltaRotZ * w;
-              }
-              s_faceBoneTouched[arrIdx] = true;
-              applied++;
-            }
-          }
-        }
-      }
-
-      for (int b = 0; b < s_faceBoneCount; b++) {
-        if (!s_faceBoneTouched[b])
-          continue;
-        s_faceBones[b].px = basePose[b].px + deltaPosAccum[b][0];
-        s_faceBones[b].py = basePose[b].py + deltaPosAccum[b][1];
-        s_faceBones[b].pz = basePose[b].pz + deltaPosAccum[b][2];
-        Quat dq = Quat::FromEulerDeg(
-            Vec3(deltaRotAccum[b][0], deltaRotAccum[b][1],
-                 deltaRotAccum[b][2]));
-        Quat rq(basePose[b].rx, basePose[b].ry, basePose[b].rz,
-                basePose[b].rw);
-        Quat res = dq * rq;
-        float len = sqrtf(res.x * res.x + res.y * res.y + res.z * res.z +
-                          res.w * res.w);
-        if (len > 1e-6f) {
-          res.x /= len;
-          res.y /= len;
-          res.z /= len;
-          res.w /= len;
-        }
-        s_faceBones[b].rx = res.x;
-        s_faceBones[b].ry = res.y;
-        s_faceBones[b].rz = res.z;
-        s_faceBones[b].rw = res.w;
-      }
-      if (applied > 0 && s_frame % 600 == 0)
-        Log("[SMC] Applied %d bone deltas (frame %d)", applied, s_frame);
-      s_faceBoneEvalOk = true;
-    } __except (1) {
-      Log("[SMC] delta accumulation exception");
+      s_faceBoneEvalOk=true;
     }
   }
 
@@ -2051,10 +2113,11 @@ static void __fastcall SMCUpdateBody(void *__this, float deltaTime,
         Vec3 p = GetBoneLocalPos(s_faceBoneRefs[i]);
         Quat r = GetBoneLocalRot(s_faceBoneRefs[i]);
         s_faceBones[i] = {p.x, p.y, p.z, r.x, r.y, r.z, r.w,
-                          s_faceBoneRefs[i]};
+                          s_faceBoneRefs[i],SMCFaceScale(s_faceBoneRefs[i])};
         captured++;
       }
       memcpy(s_faceRestPose, s_faceBones, sizeof(s_faceBones));
+      SMCCaptureNativeReference(__this);
       // 默认脸 = 中性脸；驱动基准复位到默认（「全部归零」的目标就是它）
       memcpy(s_driveBase, s_faceRestPose, sizeof(s_driveBase));
       s_driveBaseReady = true;
@@ -2098,10 +2161,9 @@ static void __fastcall SMCUpdateBody(void *__this, float deltaTime,
 // for a worker's IL2CPP invocation; busy callbacks run the original game code.
 static void (*g_characterFramePulse)() = nullptr;
 static void __fastcall HookedSMCUpdate(void *self, float dt, void *method) {
-  if (RuntimeClosing()) {if(s_origSMCUpdate)s_origSMCUpdate(self,dt,method);return;}
+  if (RuntimeClosing() || poser_close::Closing()) {if(s_origSMCUpdate)s_origSMCUpdate(self,dt,method);return;}
   std::unique_lock<std::recursive_mutex> lock(g_poseMutex, std::try_to_lock);
-  if (RuntimeClosing() || !poser_agreement::Allowed() || !g_editorEnabled.load() || !lock.owns_lock() ||
-      CharacterSwitchInProgress() || CharacterSelectionPending()) {
+  if (RuntimeClosing() || poser_close::Closing() || !poser_agreement::Allowed() || !lock.owns_lock() || CharacterSwitchInProgress()) {
     if (s_origSMCUpdate) s_origSMCUpdate(self, dt, method);
     return;
   }
@@ -2147,6 +2209,42 @@ static bool SMCValidateHookSignatures(void *update, void *job) {
           il2cpp_type_get_type(count) == 9) &&      // the same integer ABI
          SMCJobValueType(il2cpp_method_get_return_type(job)) &&
          SMCJobValueType(il2cpp_method_get_param(job, 1));
+}
+
+struct SMCNativeField {
+  const char *name;
+  size_t offset;
+  const char *space, *type;
+};
+static bool SMCNativeValueLayout(void *klass, size_t size,
+                                  std::initializer_list<SMCNativeField> fields) {
+  if (!klass) return false;
+  uint32_t alignment = 0;
+  if (il2cpp_class_value_size(klass, &alignment) != size) return false;
+  for (const auto &expected : fields) {
+    void *it = nullptr, *field = nullptr;
+    bool matched = false;
+    while ((field = il2cpp_class_get_fields(klass, &it))) {
+      if (strcmp(il2cpp_field_get_name(field), expected.name)) continue;
+      matched = il2cpp_field_get_offset(field) == expected.offset + 16 &&
+                MetadataClassIs(il2cpp_field_get_type(field), expected.space, expected.type);
+      break;
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+static bool SMCValidateNativeLayouts(void **assemblies, size_t count) {
+  auto bones = FindClass("Beyond.Gameplay.Core", "FSkeletalMorphBoneData", assemblies, count);
+  auto mappings = FindClass("Beyond.Gameplay.Core", "FSkeletalMorphMappingData", assemblies, count);
+  return SMCNativeValueLayout(bones, sizeof(SMCMorphBoneEntry), {
+      {"boneNameHash",0,"System","Int32"}, {"boneID",4,"System","Int32"},
+      {"position",8,"UnityEngine","Vector3"}, {"rotation",20,"UnityEngine","Vector3"},
+      {"scale",32,"UnityEngine","Vector3"}}) &&
+    SMCNativeValueLayout(mappings, sizeof(SMCMorphMappingEntry), {
+      {"id",0,"System","Int32"}, {"nameHash",4,"System","Int32"},
+      {"partType",12,"Beyond.Gameplay.Core","EMorphPartType"},
+      {"boneOffset",16,"System","Int32"}, {"boneLen",20,"System","Int32"}});
 }
 
 static void SMCLogHookMethod(void *method, const char *label) {
@@ -2210,12 +2308,17 @@ static void InstallSMCFaceHooks() {
       Log("[SMC] Callback signature mismatch; facial hooks disabled");
       return;
     }
+    if (!SMCValidateNativeLayouts(asms, ac)) {
+      Log("[SMC] Native bone/mapping layout mismatch; facial hooks disabled");
+      return;
+    }
     Log("[SMC] Callback ABI verified: instance Update(float), "
-        "value16 MorphJob(count32, value16)");
-    Hook(updateMethod, "SkeletalMorphCore.Update", (void *)HookedSMCUpdate,
-         (void **)&s_origSMCUpdate);
-    Hook(jobMethod, "DoEvaluateMorphToBoneJob", (void *)HookedSMCMorphJob,
-         (void **)&s_origMorphJob);
+        "value16 MorphJob(count32, value16), boneEntry=%zu mappingEntry=%zu",
+        sizeof(SMCMorphBoneEntry), sizeof(SMCMorphMappingEntry));
+    StartupHook<1015, HookedSMCUpdate>(updateMethod, "SkeletalMorphCore.Update",
+        "void(self*,f32,MethodInfo*)", &s_origSMCUpdate);
+    StartupHook<1016, HookedSMCMorphJob>(jobMethod, "DoEvaluateMorphToBoneJob",
+        "ptr(sret16*,self*,u32,job16*,MethodInfo*)", &s_origMorphJob);
     // SpecialMorphJob was a no-op interceptor. Leave its native ABI untouched.
   } __except (1) {
     Log("[SMC] InstallSMCFaceHooks exception");
@@ -2233,9 +2336,11 @@ static void ResetSMCState(bool restoreOriginal = true) {
   s_confirmedSMC = nullptr;
   s_frame = 0;
   s_bigListCaptured = false;
-  s_capturedLen = 0;
+  s_capturedExpression.clear();
+  SMCActiveState()->capturedBuffer = nullptr;
   s_faceBoneRefs = nullptr;
   s_faceBoneCount = 0;
+  SMCActiveState()->nativeReference={};
   s_faceBonesCaptured = false;
   s_charBoneXformCount = 0;
   s_charBoneXformRev = -1;
@@ -2301,18 +2406,26 @@ static int SMCSliderCount() {
 }
 
 static const char *SMCSliderLabel(int i) {
+  if (i < 0 || i >= SMCSliderCount())
+    return "";
   if (i < SMC_NUM_MOUTH)
     return s_mouthShapes[i].name;
   return s_extraMorphs[i - SMC_NUM_MOUTH].label;
 }
 
 static float SMCSliderValue(int i) {
+  if (i < 0 || i >= SMCSliderCount())
+    return 0.0f;
   if (i < SMC_NUM_MOUTH)
     return s_mouthWeights[i];
   return s_extraMorphs[i - SMC_NUM_MOUTH].weight;
 }
 
 static void SMCSliderSet(int i, float v) {
+  if (i < 0 || i >= SMCSliderCount())
+    return;
+  if (!std::isfinite(v))
+    v = 0.0f;
   if (v < 0.0f)
     v = 0.0f;
   if (v > 1.0f)
@@ -2356,13 +2469,15 @@ static int SMCReadPoseValues(void *smc, float *exprVals, float *mouthVals) {
     while ((f = il2cpp_class_get_fields(pc, &it))) {
       const char *fn = il2cpp_field_get_name(f);
       int fo = (int)il2cpp_field_get_offset(f);
-      const char *ftn = "?";
+      const char *ftnOwned = nullptr;
       if (il2cpp_field_get_type && il2cpp_type_get_name) {
         void *ft = il2cpp_field_get_type(f);
         if (ft)
-          ftn = il2cpp_type_get_name(ft);
+          ftnOwned = il2cpp_type_get_name(ft);
       }
-      if (!fn || !ftn || !strstr(ftn, "List"))
+      bool isList = fn && ftnOwned && strstr(ftnOwned, "List");
+      SMCFreeTypeName(ftnOwned);
+      if (!isList)
         continue;
       void *lst = *(void **)((char *)pose + fo);
       if (!lst)
@@ -2526,10 +2641,19 @@ static void SMCRestoreWeights() {
 
 // Find by exact actor bones, never by whichever SMC callback arrived first.
 static SMCActorState *SMCFindActor(void *core) {
+  for(const auto &entry:s_retainedSMC)if(entry.second->confirmedSMC==core)return entry.second;
   for(auto state:s_squadSMC) if(state && state->confirmedSMC==core) return state;
   void **bones=nullptr;int count=0;
-  bool needed=false;for(auto state:s_squadSMC)needed|=state && !state->confirmedSMC;
+  bool needed=false;for(const auto &entry:s_retainedSMC)needed|=!entry.second->confirmedSMC;for(auto state:s_squadSMC)needed|=state && !state->confirmedSMC;
   if(!needed || !SMCReadBoneArrayRaw(core,&bones,&count)) return &s_editorSMC;
+  for(const auto &entry:s_retainedSMC) {
+    auto state=entry.second;if(state->confirmedSMC||!UnityObjAlive(state->actor))continue;
+    int matches=0;for(int n=0;n<count;++n)for(const auto &bone:state->bones)if(bone.transform==bones[n]){++matches;break;}
+    if(matches>=3&&il2cpp_gchandle_new) {
+      auto handle=il2cpp_gchandle_new(core,false);
+      if(handle){SMCFreeGCHandle(state->retainedCore);state->retainedCore=handle;state->confirmedSMC=core;return state;}
+    }
+  }
   for(auto state:s_squadSMC) if(state && !state->confirmedSMC && UnityObjAlive(state->actor)) {
     int matches=0;
     for(int n=0;n<count;++n) for(const auto &bone:state->bones)
@@ -2537,6 +2661,7 @@ static SMCActorState *SMCFindActor(void *core) {
     if(matches<3)continue;
     uint32_t handle=il2cpp_gchandle_new?il2cpp_gchandle_new(core,false):0;
     if(!handle)return &s_editorSMC;
+    SMCFreeGCHandle(state->retainedCore);
     state->retainedCore=handle;state->confirmedSMC=core;
     return state;
   }

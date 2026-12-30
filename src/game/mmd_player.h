@@ -1,19 +1,28 @@
 #pragma once
 #include "core/build_features.h"
+#include "core/plugin_paths.h"
 #include "game/char_state.h"
 #include "game/mmd_io.h"
 #include "game/mmd_dialog_history.h"
+#include "game/mmd_rig_history.h"
 #include "game/mmd_audio.h"
+#include "game/mmd_music_mute.h"
 #include "game/smc_morph.h"
 #include "math/mmd_props.h"
 #include "math/mmd_retarget.h"
+#include "math/mmd_edited_eyes.h"
+#include "math/blender_bridge.h"
 #include "math/mmd_thumb.h"
 #include "math/mmd_calibration.h"
 #include "game/mmd_avatar.h"
+#include "game/mmd_movement.h"
 #include "game/mmd_terrain.h"
 #include "math/mmd_adaptation.h"
+#include "math/mmd_motion_issues.h"
+#include "math/cloth_playback_start.h"
 #include "game/mmd_camera.h"
 #include "game/mmd_camera_settings.h"
+#include "game/mmd_visibility.h"
 #include "nlohmann/json.hpp"
 #include <atomic>
 #include <chrono>
@@ -137,9 +146,11 @@ static std::string MmdFingerprint() {
   return s.str();
 }
 static std::filesystem::path MmdConfigDirectory() {
-  wchar_t p[32768] = {};
-  GetModuleFileNameW(GetModuleHandleW(L"poser.dll"), p, 32768);
-  return std::filesystem::path(p).parent_path() / L"mmd";
+  static const std::filesystem::path dir = [] {
+    auto p = PoserFilePath(L"mmd");
+    return p.empty() ? std::filesystem::path() : std::filesystem::path(p);
+  }();
+  return dir;
 }
 static bool MmdMigrateBodyCalibrations() {
   static bool attempted=false,ready=false;
@@ -185,6 +196,14 @@ static bool MmdBindCalibration(mmd::RetargetProfile &profile) {
   lastFailure=failure;
   return ready;
 }
+// Read Avatar rest axes without posing the character or borrowing mouse heading.
+static bool MmdFirstPersonHeading(Quat &bias) {
+  auto profile=MmdCurrentProfile();
+  std::string error;
+  if(mmd_avatar::Calibrate(g_charAnimator,profile,error)&&profile.valid()&&first_person::HeadBasis(profile,bias))return true;
+  Log("[FP] Avatar heading unavailable: %s",error.c_str());
+  return false;
+}
 static uint64_t s_mmdCalibrationSerial=0;
 static void MmdSaveCalibration(const mmd::RetargetProfile &p) {
   if(!MmdMigrateBodyCalibrations())throw std::runtime_error(u8"旧身体校准备份失败，请检查目录权限后重启；本次仍使用自动校准");
@@ -224,8 +243,10 @@ static void MmdSaveCalibration(const mmd::RetargetProfile &p) {
       throw std::runtime_error("Cannot save calibration");
   }
   if (!MoveFileExW(temp.c_str(), dest.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(temp.c_str());
     throw std::runtime_error("Cannot replace calibration");
+  }
   ++s_mmdCalibrationSerial;
 }
 static bool MmdLoadCalibration(mmd::RetargetProfile &p) {
@@ -260,7 +281,19 @@ struct MmdSavedTransform {
   void *transform;
   Vec3 pos;
   Quat rot;
+  Vec3 scale{1,1,1};
+  bool scaleOwned=false;
 };
+static void MmdRestoreTransform(const MmdSavedTransform &b) {
+  if(!UnityObjAlive(b.transform))return;
+  MmdRawPose(b.transform,b.pos,b.rot);
+  if(b.scaleOwned)mmd_camera::Write(g_transform_set_localScale,b.transform,b.scale);
+}
+// The image-sequence recorder owns transport while it renders all layers of a
+// fixed sample. Ordinary playback and audio must not advance behind its back.
+static std::atomic<bool> g_mmdOfflineRecording{false};
+static std::atomic<double> g_mmdOfflineNow{0};
+static double MmdSimulationNow(){return g_mmdOfflineRecording?g_mmdOfflineNow.load():MmdNow();}
 struct MmdSavedComponent {
   void *component;
   bool enabled;
@@ -306,7 +339,11 @@ static int MmdChildCount(void *transform) {
 }
 #include "game/mmd_secondary_motion.h"
 struct MmdSession {
+  std::array<bool,2> previousEyes{};
+  eiem_playback::PlaybackWaitBudget clothWaitBudget;
+  mmd_visibility::State visibility;
   poser_secondary::State secondary;
+  std::shared_ptr<MmdMovementLease> movement;
   bool bodyOwned = false;
   uint64_t cameraSession = 0;
   Quat cameraBasis;
@@ -319,8 +356,14 @@ struct MmdSession {
   Vec3 rootPos;
   Quat rootRot;
   mmd::Matrix anchorWorld;
+  mmd::Matrix anchorWorldInverse;
   mmd_terrain::Runtime terrain;
   bool anchorWorldValid=false;
+  bool anchorWorldInverseValid=false;
+  std::vector<int> humanBoneForAll;
+  int humanBoneMapRev = -1;
+  int humanBoneMapCount = -1;
+  int rootHumanBone = -1;
   std::vector<MmdSavedTransform> transforms;
   std::shared_ptr<GripReferences> references;
   std::vector<MmdSavedComponent> components;
@@ -329,14 +372,90 @@ struct MmdSession {
   std::vector<AccessoryBone> accessories;
   std::vector<AccessoryChain> chains;
 };
+static void MmdSyncSessionHumanBoneMap(MmdSession &s, const std::vector<AllBone> &bones) {
+  s.humanBoneForAll.assign(bones.size(), -1);
+  for (size_t i = 0; i < bones.size(); ++i) {
+    void *t = bones[i].transform;
+    for (int h = 0; h < s_humanBoneCount; ++h) {
+      if (s_humanBones[h].transform == t) {
+        s.humanBoneForAll[i] = h;
+        break;
+      }
+    }
+  }
+  s.rootHumanBone = -1;
+  if (s.root) {
+    for (int h = 0; h < s_humanBoneCount; ++h) {
+      if (s_humanBones[h].transform == s.root) {
+        s.rootHumanBone = h;
+        break;
+      }
+    }
+  }
+  s.humanBoneMapRev = s_bonesRev;
+  s.humanBoneMapCount = s_humanBoneCount;
+}
+static void MmdWriteBoneScale(MmdSession &session,size_t index,Vec3 scale) {
+  if(index>=session.transforms.size()||index>=s_allBones.size())return;
+  auto &saved=session.transforms[index];
+  if(saved.transform!=s_allBones[index].transform||!UnityObjAlive(saved.transform)||
+     !g_transform_get_localScale||!g_transform_set_localScale)return;
+  // Acquire only scales actually authored by Blender, leaving ordinary VMD
+  // playback and original non-unit character scales untouched.
+  if(!saved.scaleOwned) {saved.scale=MmdLocalScale(saved.transform);saved.scaleOwned=true;}
+  mmd_camera::Write(g_transform_set_localScale,saved.transform,scale);
+}
+static std::vector<mmd_visibility::State> s_mmdVisibilityRetired;
+static bool MmdVisibilityRestore(mmd_visibility::State &state) {
+  const bool owned=bool(state.lease);
+  if(mmd_visibility::Restore(state)) {
+    if(owned)Log("[MMD-VISIBILITY] stage=restored original render flags/layers released");
+    return true;
+  }
+  if(!state.failed)Log("[MMD-VISIBILITY] renderer restoration deferred; retained original instance only");
+  state.failed=true;state.retryAt=MmdNow()+1;return false;
+}
+static void MmdVisibilityDrain() {
+  if(!ClothOnMainThread())return;
+  const double now=MmdNow();
+  for(auto it=s_mmdVisibilityRetired.begin();it!=s_mmdVisibilityRetired.end();)
+    if(now>=it->retryAt&&MmdVisibilityRestore(*it))it=s_mmdVisibilityRetired.erase(it);else ++it;
+  mmd_visibility::RestoreCulling();
+}
+static void MmdReleaseVisibility(MmdSession &session) {
+  if(!session.visibility.lease)return;
+  if(ClothOnMainThread()&&MmdVisibilityRestore(session.visibility))return;
+  session.visibility.retryAt=0;
+  s_mmdVisibilityRetired.push_back(std::move(session.visibility));session.visibility={};
+}
+static void MmdApplyVisibility(MmdSession &session,bool visible,double frame=0) {
+  MmdVisibilityDrain();
+  auto &state=session.visibility;
+  const bool hidden=bool(state.lease);
+  bool pending=false;for(const auto &old:s_mmdVisibilityRetired)
+    if(old.lease){void *root=nullptr;const auto life=old.lease->root.inspect(root);
+      pending|=life==mmd_visibility::Life::Unavailable||root==session.root;}
+  const bool ok=!pending&&mmd_visibility::Tick(state,session.animator,session.root,visible,MmdNow());
+  if(!ok&&!state.failed)Log("[MMD-VISIBILITY] model display unavailable actor=%p frame=%.3f; motion continues, retained originals used for restoration",session.animator,frame);
+  if(ok&&hidden!=bool(state.lease))Log("[MMD-VISIBILITY] stage=%s actor=%p frame=%.3f renderers=%zu layer=%d cameras=%zu renderOnly=1",
+      state.lease?"hidden":"shown",session.animator,frame,state.lease?state.lease->renderers.size():size_t(0),
+      state.lease&&state.lease->culling?state.lease->culling->layer:-1,
+      mmd_visibility::exclusion?mmd_visibility::exclusion->cameras.size():size_t(0));
+  state.failed=!ok;
+}
+static void MmdApplyVisibility(MmdSession &session,const mmd::MotionClip &clip,double frame) {
+  MmdApplyVisibility(session,mmd::SampleVisibility(clip,frame),frame);
+}
 #include "math/mmd_face_bindings.h"
 using MmdMorphMapping=mmd_face_bindings::Mapping;
 struct MmdLoadResult {
+  uint64_t resourceSerial=0;
   int kind = 0;
   int motionTarget = 0; // Immutable preset destination: 0 shared, 1-4 squad slots.
   bool cancelled = false;
   std::string file, error;
   mmd::MotionClip clip;
+  std::shared_ptr<const blender_bridge::Clip> edited;
   mmd::RigDefinition rig;
   nlohmann::json adaptation;
   std::shared_ptr<const mmd::AudioClip> music;
@@ -351,7 +470,41 @@ struct MmdMotionOverride {
   mmd::MotionAmplitude amplitude;
   std::string file;
 };
+#include "game/actor_feature_store.h"
+struct MmdEditorContext;
+struct MmdSharedResources {
+  bool show=true;
+  mmd::AudioPlayer audio;
+  bool musicEnabled=true;
+  float musicVolume=.7f,musicOffset=0;
+  std::string musicFile,musicError;
+  poser::ActorBinding musicBinding,cameraBinding;
+  uint64_t musicRequest=0;
+};
+static MmdSharedResources &g_mmdShared=*new MmdSharedResources;
 struct MmdPlayer {
+  mmd::EditedEyes editedEyes;
+  void *faceCachedActor=nullptr;
+  int faceCachedRevision=-1;
+  std::string faceRawModel,faceModelKey;
+  std::string actorKey;
+  void *actor=nullptr;
+  unsigned clothSlot=0;
+  int lastClothGateState=-1;
+  std::shared_ptr<MmdEditorContext> context;
+  std::shared_ptr<GripReferences> contextReferences;
+  std::shared_ptr<SMCActorState> editorFace;
+  mmd::DeferredStart startRequest;
+  void *startEntity=nullptr;
+  double startDeadline=0;
+  std::shared_ptr<const blender_bridge::Clip> editedBody,editedCamera;
+  std::vector<bool> editedScaleTracks;
+  std::vector<int> editedBoneMap;
+  Quat editedRootRotation;
+  bool editedHasRootRotation=false;
+  std::string editedBodyFile,editedCameraFile;
+  std::map<std::string,float> editedFaces;
+  std::set<std::string> editedFaceOverrides;
   bool faceSettingsLoaded=false,faceLibraryStarted=false,faceLibraryLoading=false;
   std::vector<std::shared_ptr<const character_face::Profile>> faceLibrary;
   std::shared_ptr<const character_face::Profile> characterFace;
@@ -372,7 +525,11 @@ struct MmdPlayer {
   mmd::RigDefinition baseRig = mmd::StandardRig();
   mmd::RigAdaptation adaptation=mmd::DefaultRigAdaptation();
   int adaptationRevision = 0;
+  int adaptationSavedRevision = -1;
   std::string adaptationFile;
+  bool adaptationHistoryLoaded = false;
+  mmd::RigPresetHistory pendingAdaptation;
+  std::string adaptationRestoreStatus;
   int sourcePreset = 0; // 0: A-pose, 1: extracted T-pose; manual selection
   mmd::IkMode ikMode = mmd::IkMode::FollowMotion;
   mmd::MotionAmplitude amplitude;
@@ -381,18 +538,23 @@ struct MmdPlayer {
   std::string motionCalibrationFile;
   std::array<MmdMotionOverride, 4> squadMotion;
   int motionCalibrationTarget = 0; // Editor selection, never a loader destination.
+  bool gazeCamera=false;
+  float gazeStrength=1;
   mmd::RetargetProfile profile;
   mmd::RetargetProfile playbackProfile;
   std::string thumbStatus;
   mmd::Retargeter mapper;
   mmd::Timeline timeline;
-  mmd::AudioPlayer audio;
-  bool musicEnabled = true;
-  float musicVolume = .7f, musicOffset = 0;
-  std::string musicFile, musicError;
+  mmd::AudioPlayer &audio=g_mmdShared.audio;
+  bool &musicEnabled=g_mmdShared.musicEnabled;
+  float &musicVolume=g_mmdShared.musicVolume,&musicOffset=g_mmdShared.musicOffset;
+  std::string &musicFile=g_mmdShared.musicFile,&musicError=g_mmdShared.musicError;
+  bool muteGameMusic=false, mirrorMotion=false;
   MmdSession session;
+  bool lockGameMovement=false;
   bool reference = false, inPlace = false, freezeCloth = false, preview = false,
-       show = true, autoScale = true;
+       autoScale = true;
+  bool &show=g_mmdShared.show;
   float scale = .08f, height = 0;
   mmd_terrain::Settings terrain;
   bool calibrateRequested=false;
@@ -400,6 +562,7 @@ struct MmdPlayer {
                                    calibrationStatus;
   std::map<std::string, MmdMorphMapping> morphMap;
   std::vector<std::string> report;
+  mmd::MotionIssues boneIssues;
   std::future<MmdLoadResult> loader;
   bool loading = false;
   int profileRevision = -1;
@@ -408,7 +571,76 @@ struct MmdPlayer {
 // Process-lifetime owner: its futures and XAudio voices must not be destroyed
 // by the CRT under the DLL loader lock after Windows has stopped other threads.
 // Normal plugin disable still performs MmdStop and joins imports explicitly.
-static MmdPlayer &g_mmd = *new MmdPlayer;
+#include "game/actor_feature_store.h"
+static poser::ActorFeatureStore<MmdPlayer> &s_mmdPlayers=*new poser::ActorFeatureStore<MmdPlayer>;
+static MmdPlayer *s_activeMmd=&s_mmdPlayers.select("");
+static MmdPlayer *s_selectedMmd=s_activeMmd;
+#define g_mmd (*s_activeMmd)
+static bool &MmdActorGazeCamera(){return g_mmd.gazeCamera;}
+static float &MmdActorGazeStrength(){return g_mmd.gazeStrength;}
+#define POSER_ACTOR_MMD 1
+#define s_mmdEditorContext (g_mmd.context)
+#include "game/mmd_editor_context.h"
+#define s_mmdStartRequest (g_mmd.startRequest)
+#define s_mmdStartEntity (g_mmd.startEntity)
+#define s_mmdStartDeadline (g_mmd.startDeadline)
+struct MmdPlayerScope {
+  poser::ActorFeatureScope<MmdPlayer> selection;
+  unsigned previousCloth=s_clothActorIndex;
+  explicit MmdPlayerScope(MmdPlayer &player):selection(s_activeMmd,player) {s_clothActorIndex=player.clothSlot;}
+  ~MmdPlayerScope(){s_clothActorIndex=previousCloth;}
+};
+static void MmdSelectActor() {
+  if(g_curCharKey.empty())return;
+  auto &player=s_mmdPlayers.select(g_curCharKey);
+  if(player.actorKey.empty()) {
+    for(unsigned slot=5;slot<ClothActorCount;++slot) {
+      bool used=ClothActorBusy(slot);
+      for(auto &entry:s_mmdPlayers.all())used|=entry.second->clothSlot==slot;
+      if(!used){player.clothSlot=slot;break;}
+    }
+    if(!player.clothSlot)throw std::runtime_error("Too many retained actor instances");
+    player.actorKey=g_curCharKey;player.actor=g_charAnimator;
+  }
+  s_activeMmd=&player;s_selectedMmd=&player;s_clothActorIndex=player.clothSlot;
+  auto &request=s_ClothActorRequest.Get();request.entity=g_mainCharEntity;request.animator=g_charAnimator;
+}
+static void MmdRememberEditorFace() {g_mmd.editorFace=s_editorSMCPtr;}
+static void MmdRestoreEditorFace() {
+  auto &m=g_mmd;
+  if (m.context && !m.session.active && m.context->animator==g_charAnimator) {
+    const bool sameRig=m.context->bones.size()==s_allBones.size() &&
+        std::equal(m.context->bones.begin(),m.context->bones.end(),s_allBones.begin(),
+                   [](const auto &a,const auto &b){return a.transform==b.transform;});
+    auto retained=s_retainedSMC.find(g_charAnimator);
+    if (retained!=s_retainedSMC.end() && retained->second==m.editorFace.get())
+      s_retainedSMC.erase(retained);
+    // A rebuilt model can reuse the animator with different facial bones.
+    // Never recycle its old transforms into the new editor.
+    if (!sameRig && m.editorFace!=s_editorSMCPtr) m.editorFace.reset();
+    Log("[INTERACTION] resume editor rig old=%d new=%d sameBones=%d",
+        m.context->revision,s_bonesRev,int(sameRig));
+    MmdResumeIdleEditor(m);
+    m.profileRevision=-1;
+    m.profileAnimator=nullptr;
+  }
+  if(m.editorFace&&m.editorFace->actor==g_charAnimator) {
+    s_editorSMCPtr=m.editorFace;s_activeSMC=nullptr;
+    s_smcAutomation=s_editorSMC.automation;s_editorSMC.automation={};
+    poser_gaze::editor=std::move(s_editorSMC.gaze);
+    s_editorSMC.revision=s_bonesRev;s_editorSMC.bones=s_allBones;s_editorSMC.frozen=g_frozen;
+  } else {m.editorFace=s_editorSMCPtr;m.editorFace->actor=g_charAnimator;}
+}
+static MmdPlayer &MmdPlayerForActor(void *actor) {
+  for(auto &entry:s_mmdPlayers.all())if(entry.second->actor==actor)return *entry.second;
+  return *s_selectedMmd;
+}
+static bool MmdAnySingleActive() {
+  for(auto &entry:s_mmdPlayers.all())if(entry.second->session.active)return true;
+  return false;
+}
+static bool g_blenderEditing=false;
+static bool (*g_blenderTick)()=nullptr;
 struct MmdMotionView {
   mmd::MotionCalibration &motion;
   mmd::MotionAmplitude &amplitude;
@@ -454,10 +686,46 @@ struct MmdSquadBridge {
 static MmdSquadBridge g_mmdSquadBridge;
 static bool MmdSquadOwnsPose() {return g_mmdSquadBridge.active && g_mmdSquadBridge.active();}
 static bool MmdSquadBusy() {return g_mmdSquadBridge.busy && g_mmdSquadBridge.busy();}
-static mmd::DeferredStart s_mmdStartRequest;
-static void *s_mmdStartEntity=nullptr;
-static double s_mmdStartDeadline=0;
+static bool MmdOwnsPose() {return g_mmd.session.active||MmdSquadOwnsPose();}
+static bool MmdOwnsCurrentActor() {
+  for(auto &entry:s_mmdPlayers.all()) {
+    auto &m=*entry.second;
+    if(m.session.active&&m.session.bodyOwned&&m.session.animator==g_charAnimator)return true;
+  }
+  if(MmdSquadOwnsPose())for(auto actor:s_squadSMC)if(actor&&actor->actor==g_charAnimator)return true;
+  return false;
+}
+static bool MmdRetainForEditorChange() {
+  const bool owns=MmdOwnsCurrentActor();
+  if(g_charAnimator&&s_humanBoneCount>0) {
+    if(!g_mmd.session.active||!s_mmdEditorContext) {
+      auto references=std::make_shared<GripReferences>();
+      auto retain=[&](void *object) {if(UnityObjAlive(object)&&il2cpp_gchandle_new) {
+        auto handle=il2cpp_gchandle_new(object,false);if(handle)references->handles.push_back(handle);
+      }};
+      retain(g_charAnimator);retain(g_charAnimComp);retain(g_mainCharEntity);retain(g_captureEntity);
+      for(auto &bone:s_allBones)retain(bone.transform);
+      for(auto &bone:s_accessoryBones) {retain(bone.transform);for(auto component:bone.physicsComps)retain(component);}
+      s_mmdEditorContext=std::make_shared<MmdEditorContext>();g_mmd.contextReferences=std::move(references);
+    }
+    if(g_mmd.editorFace)s_mmdEditorContext->face=g_mmd.editorFace;
+    auto &face=*s_mmdEditorContext->face;
+    face.actor=g_charAnimator;face.root=GetCharRootTransform();
+    face.bones=s_mmdEditorContext->bones;face.revision=s_mmdEditorContext->revision;face.frozen=g_frozen;
+    if(s_mmdEditorContext->face==s_editorSMCPtr) {
+      face.automation=s_smcAutomation;s_smcAutomation={};
+      face.gaze=std::move(poser_gaze::editor);poser_gaze::editor={};
+    }
+    if(!face.retainedCore&&face.confirmedSMC&&il2cpp_gchandle_new)
+      face.retainedCore=il2cpp_gchandle_new(face.confirmedSMC,false);
+    s_retainedSMC[g_charAnimator]=&face;
+    s_editorSMCPtr=std::make_shared<SMCActorState>();s_activeSMC=nullptr;
+    s_editorSquadFrozen=false;
+  }
+  return owns;
+}
 static void *MmdSelectedEntity() {
+  if(s_activeMmd!=s_selectedMmd)return g_captureEntity;
   AcquireSRWLockShared(&g_pendingCharacterLock);
   void *entity=g_pendingSelection?g_pendingEntity:g_captureEntity;
   ReleaseSRWLockShared(&g_pendingCharacterLock);
@@ -476,13 +744,24 @@ static void MmdCancelStart() {
 static const std::vector<mmd::CameraKey> &MmdCameraKeys() {
   return g_mmd.cameraFile.empty() ? g_mmd.clip.cameras : g_mmd.cameraTrack;
 }
-static bool MmdHasContent() { return !g_mmd.clip.empty() || !MmdCameraKeys().empty(); }
+static bool MmdHasBody() {return g_mmd.editedBody || !g_mmd.clip.bones.empty();}
+static bool MmdHasContent() { return g_mmd.editedBody || g_mmd.editedCamera || !g_mmd.clip.empty() || !MmdCameraKeys().empty(); }
+static bool MmdBindEditedSkeleton() {
+  auto &m=g_mmd;m.editedBoneMap.clear();
+  if(!m.editedBody)return true;
+  try {
+    std::vector<std::string> names;std::vector<int> parents;
+    for(const auto &b:s_allBones){names.push_back(b.name);parents.push_back(b.parentIdx);}
+    m.editedBoneMap=m.editedBody->bindSkeleton(CurrentCharModelKey(),names,parents);
+    m.editedEyes.bind(m.rig,m.clip,m.profile,mmd::AdaptedRoles(m.adaptation),m.adaptation.tracks);
+    return true;
+  } catch(const std::exception &e) {m.status=std::string(u8"Blender 动作骨架无法匹配：")+e.what();return false;}
+}
 static void MmdUpdateDuration() {
   auto &m=g_mmd;const auto &keys=MmdCameraKeys();
-  uint32_t last=0;
-  for(const auto &kv:m.clip.bones)if(!kv.second.empty())last=(std::max)(last,kv.second.back().frame);
-  for(const auto &kv:m.clip.morphs)if(!kv.second.empty())last=(std::max)(last,kv.second.back().frame);
-  m.timeline.duration=(std::max)(last/30.0,mmd::CameraDuration(keys,m.cameraSettings));
+  m.timeline.duration=(std::max)(m.clip.modelDuration(),mmd::CameraDuration(keys,m.cameraSettings));
+  if(m.editedBody)m.timeline.duration=(std::max)(m.timeline.duration,m.editedBody->duration());
+  if(m.editedCamera)m.timeline.duration=(std::max)(m.timeline.duration,m.editedCamera->duration()+m.cameraSettings.timeOffset);
 }
 static void MmdSelectCameraSettings() {
   auto &m=g_mmd;
@@ -490,7 +769,8 @@ static void MmdSelectCameraSettings() {
   if(actor!=g_charAnimator||revision!=s_bonesRev) {
     actor=g_charAnimator;revision=s_bonesRev;model=character_face::ModelKey(CurrentCharModelKey());
   }
-  m.cameraPresets.load(MmdConfigDirectory()/L"camera-settings.json");
+  if(!m.cameraPresets.loaded)
+    m.cameraPresets.load(MmdConfigDirectory()/L"camera-settings.json");
   auto previous=m.cameraPresets.selected;
   m.cameraPresets.select(model,m.cameraTrackId,m.cameraSettings);
   if(previous!=m.cameraPresets.selected)MmdUpdateDuration();
@@ -501,13 +781,19 @@ static void MmdCameraTrackChanged() {
 }
 static void MmdPublishCamera() {
   auto &m=g_mmd;auto &s=m.session;const auto &keys=MmdCameraKeys();
-  if (!s.active || m.preview || !m.cameraSettings.enabled || keys.empty() || !mmd_camera::ready) {
+  if(!g_mmdShared.cameraBinding.owns(m.actorKey))return;
+  if (!s.active || m.preview || !m.cameraSettings.enabled || (!m.editedCamera&&keys.empty()) || !mmd_camera::ready) {
     mmd_camera::Stop();return;
   }
   // Track actual model-root motion; camera-only playback can follow locomotion.
   Vec3 delta=GetBoneWorldPos(s.root)-s.anchorWorld.position();
   Vec3 correction=s.bodyOwned?mmd::Rotation(s.anchorWorld)*Vec3{0,m.height,0}:Vec3{};
   correction.y+=s.terrain.rootOffset;
+  if(m.editedCamera) {
+    auto pose=blender_bridge::PlaceCamera(m.editedCamera->sample(m.timeline.seconds-m.cameraSettings.timeOffset),
+      m.cameraSettings,s.anchorWorld.position(),mmd::Rotation(s.anchorWorld),delta,correction);
+    mmd_camera::Publish({true,s.cameraSession,s.animator,pose,nullptr,0,m.timeline.seconds*30});return;
+  }
   mmd_camera::Publish({true,s.cameraSession,s.animator,
     mmd::PlaceCamera(mmd::SampleCamera(keys,mmd::CameraFrame(m.timeline.seconds,m.cameraSettings),m.cameraSettings),
       m.cameraSettings,s.anchorWorld.position(),s.cameraBasis,delta,m.scale,
@@ -515,7 +801,9 @@ static void MmdPublishCamera() {
 }
 
 static void MmdSyncAudio() {
+  if(g_mmdOfflineRecording)return;
   auto &m = g_mmd;
+  if(!g_mmdShared.musicBinding.owns(m.actorKey))return;
   try {
     m.audio.sync(m.timeline, m.session.active && !m.preview,
                  m.musicEnabled, m.musicOffset, m.musicVolume);
@@ -542,54 +830,49 @@ static void MmdHideSessionProps(MmdSession &s, bool force = false) {
   if (!force && now < s.nextPropScan)
     return;
   s.nextPropScan = now + .2;
-  // Reassert hidden state if an independent idle/weapon controller enables it.
-  for (const auto &prop : s.props) {
-    bool active = false;
-    if (MmdActiveSelf(prop.object, &active) && active)
-      MmdSetActive(prop.object, false);
+  struct Node {void *transform;int parent;};
+  std::vector<Node> nodes,pending{{s.root,-1}};
+  std::vector<mmd::PlaybackVisibilityNode> visibility;
+  while(!pending.empty()&&nodes.size()<8192) {
+    const auto node=pending.back();pending.pop_back();
+    if(!UnityObjAlive(node.transform))continue;
+    char name[256]{};GetBoneName(node.transform,name,sizeof(name));
+    int index=int(nodes.size());nodes.push_back(node);
+    visibility.push_back({node.parent,node.transform!=s.root&&mmd::IsPlaybackPropNode(name),mmd::IsPlaybackPersistentEffect(name)});
+    int count=MmdChildCount(node.transform);
+    if(count<0||count>8192)return;
+    for(int child=0;child<count;++child){void *args[]{&child};
+      if(void *next=Invoke(g_transform_GetChild,node.transform,args))pending.push_back({next,index});}
   }
-  std::vector<void *> pending{s.root};
-  size_t visited = 0;
-  while (!pending.empty() && ++visited <= 8192) {
-    void *t = pending.back();
-    pending.pop_back();
-    if (!UnityObjAlive(t))
-      continue;
-    char name[256] = {};
-    GetBoneName(t, name, sizeof(name));
-    if (t != s.root && mmd::IsPlaybackPropNode(name)) {
-      void *object = Invoke(g_component_get_gameObject, t);
-      bool active = false;
-      if (MmdActiveSelf(object, &active)) {
-        auto found = std::find_if(
-            s.props.begin(), s.props.end(),
-            [&](const MmdSavedProp &p) { return p.object == object; });
-        if (found == s.props.end()) {
-          s.props.push_back({object, active});
-          // 游戏会不断重建同名部件，逐个记会刷屏：同一个名字只记第一次
-          static std::vector<std::string> loggedNames;
-          std::string key(name);
-          if (std::find(loggedNames.begin(), loggedNames.end(), key) ==
-              loggedNames.end()) {
-            loggedNames.push_back(key);
-            Log("[MMD] prop hidden: %s (was active=%d)", name, int(active));
-          }
-        }
-        if (active)
-          MmdSetActive(object, false);
-      }
-      continue;
+  if(!pending.empty())return; // Do not hide an ancestor with an unvisited effect.
+  const auto hidden=mmd::PlaybackHiddenNodes(visibility);
+  // Effects can be attached after playback starts. Release an old container
+  // lease before hiding its non-effect children, preserving original activity.
+  std::vector<void*> desired;
+  for(size_t n=0;n<nodes.size()&&n<hidden.size();++n)
+    if(hidden[n]&&(nodes[n].parent<0||!hidden[nodes[n].parent]))
+      desired.push_back(Invoke(g_component_get_gameObject,nodes[n].transform));
+  for(auto it=s.props.begin();it!=s.props.end();) {
+    if(std::find(desired.begin(),desired.end(),it->object)==desired.end()) {
+      bool active=false;if(MmdActiveSelf(it->object,&active)&&active!=it->active)MmdSetActive(it->object,it->active);
+      it=s.props.erase(it);
+    } else ++it;
+  }
+  for(size_t n=0;n<nodes.size()&&n<hidden.size();++n) {
+    if(!hidden[n]||(nodes[n].parent>=0&&hidden[nodes[n].parent]))continue;
+    void *object=Invoke(g_component_get_gameObject,nodes[n].transform);bool active=false;
+    if(!MmdActiveSelf(object,&active))continue;
+    const auto found=std::find_if(s.props.begin(),s.props.end(),[&](const MmdSavedProp &p){return p.object==object;});
+    if(found==s.props.end()) {
+      s.props.push_back({object,active});char name[256]{};GetBoneName(nodes[n].transform,name,sizeof(name));
+      Log("[MMD] prop hidden: %s (was active=%d, persistent VFX retained)",name,int(active));
     }
-    int count = MmdChildCount(t);
-    for (int child = 0; child < count; ++child) {
-      void *args[] = {&child};
-      if (void *next = Invoke(g_transform_GetChild, t, args))
-        pending.push_back(next);
-    }
+    if(active)MmdSetActive(object,false);
   }
 }
 static void MmdHideProps(bool force = false) {MmdHideSessionProps(g_mmd.session,force);}
 static std::atomic<HWND> s_mmdDialog{nullptr};
+static std::atomic<bool> s_mmdDialogBusy{false};
 static std::atomic<bool> s_mmdClosing{false};
 static UINT_PTR CALLBACK MmdDialogHook(HWND window, UINT message, WPARAM,
                                        LPARAM) {
@@ -627,8 +910,10 @@ static void MmdSaveFaceSettings() {
     auto j=face_mixing::Write(g_mmd.faceSettings);j["mappings"]=g_mmd.faceSavedMappings;
     {std::ofstream f(temp,std::ios::binary|std::ios::trunc);f<<j.dump(2);f.flush();
       if(!f)throw std::runtime_error("Could not write character face settings");}
-    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+      DeleteFileW(temp.c_str());
       throw std::runtime_error("Could not replace character face settings");
+    }
   } catch(const std::exception &e){g_mmd.faceLibraryError=e.what();}
 }
 static void MmdSaveMappings(bool native) {
@@ -645,8 +930,10 @@ static void MmdSaveMappings(bool native) {
     auto path=dir/L"morph-mapping.json",temp=dir/L"morph-mapping.json.tmp";
     {std::ofstream f(temp,std::ios::binary|std::ios::trunc);f<<j.dump(2);f.flush();
       if(!f)throw std::runtime_error("Could not write fixed expression mappings");}
-    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+      DeleteFileW(temp.c_str());
       throw std::runtime_error("Could not replace fixed expression mappings");
+    }
     g_mmd.faceSavedNativeMappings=std::move(j);
   } catch(const std::exception &e){g_mmd.faceLibraryError=e.what();}
 }
@@ -660,7 +947,7 @@ static void MmdMapMorphs() {
       kv.first,m.characterFace.get(),catalog,m.faceSavedMappings,m.faceSavedNativeMappings);
 }
 static void MmdReloadCharacterFaces() {
-  auto &m=g_mmd;if(m.faceLibraryLoading||MmdOwnsPose())return;
+  auto &m=g_mmd;if(m.faceLibraryLoading||MmdOwnsPose()||s_mmdClosing.load()||RuntimeClosing()||poser_close::Closing())return;
   m.faceLibraryStarted=true;m.faceLibraryLoading=true;m.faceLibraryError.clear();
   auto directory=MmdConfigDirectory()/L"character-faces";
   m.faceLoader=std::async(std::launch::async,[directory] {
@@ -693,9 +980,18 @@ static void MmdPollCharacterFaces() {
   if(!m.faceLibraryStarted)MmdReloadCharacterFaces();
   if(m.faceLibraryLoading&&m.faceLoader.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
     auto result=m.faceLoader.get();m.faceLibraryLoading=false;m.faceLibraryError=result.error;
-    if(result.error.empty()){m.faceLibrary=std::move(result.profiles);changed=true;}
+    if(result.error.empty()){
+      m.faceLibrary=std::move(result.profiles);changed=true;
+      poser_blush::labels.clear();for(const auto &p:m.faceLibrary)poser_blush::labels[p->key]=p->label;
+    }
   }
-  auto key=character_face::ModelKey(CurrentCharModelKey());
+  if(m.faceCachedActor!=g_charAnimator||m.faceCachedRevision!=s_bonesRev) {
+    m.faceCachedActor=g_charAnimator;
+    m.faceCachedRevision=s_bonesRev;
+    m.faceRawModel=CurrentCharModelKey();
+    m.faceModelKey=character_face::ModelKey(m.faceRawModel);
+  }
+  const auto &key=m.faceModelKey;
   if(changed||key!=m.faceModel||m.faceSelectionGeneration!=s_faceGeneration||m.faceSelectionReady!=s_faceHierarchy.ready) {
     selectionChanged=true;
     auto previous=m.characterFace;m.faceModel=key;m.characterFace.reset();float best=1e30f;
@@ -709,35 +1005,33 @@ static void MmdPollCharacterFaces() {
     m.faceSelectionGeneration=s_faceGeneration;m.faceSelectionReady=s_faceHierarchy.ready;
     if(changed||previous!=m.characterFace)MmdMapMorphs();
   }
-  SMCFaceSelectProfile(m.characterFace,CurrentCharModelKey());
+  SMCFaceSelectProfile(m.characterFace,m.faceRawModel);
   if(selectionChanged)MmdReport();
 }
 static void MmdReport() {
   auto &m = g_mmd;
   m.report = m.clip.warnings;
+  if(!m.clip.visibility.empty())m.report.push_back(u8"模型显示：按 VMD 显示开关逐帧播放（"+std::to_string(m.clip.visibility.size())+u8" 个关键帧）");
   m.report.insert(m.report.end(), m.rig.warnings.begin(), m.rig.warnings.end());
-  mmd::RigEvaluator evaluation;
-  auto roles = mmd::AdaptedRoles(m.adaptation);
-  std::vector<int> outputs;
-  for (int i = 0; i < 55; ++i) {
-    auto it = roles.find(i);
-    outputs.push_back(m.rig.find(it == roles.end() ? mmd::RoleNames()[i] : it->second));
-  }
-  evaluation.bind(m.rig, m.clip, m.adaptation.tracks, outputs);
-  for (const auto &kv : m.adaptation.tracks)
-    if (!kv.second.empty() && !m.clip.bones.count(kv.second))
-      m.report.push_back(u8"映射的动作轨道不存在：" + kv.second + u8" → " + kv.first);
-  for (const auto &name : evaluation.unmapped)
-    m.report.push_back(u8"未映射或不影响人体的骨骼: " + name);
+  m.boneIssues=m.editedBody?mmd::MotionIssues{}:mmd::AnalyzeMotionIssues(m.rig,m.clip,m.adaptation);
+  for (const auto &issue : m.boneIssues.unresolved)
+    m.report.push_back(std::string(mmd::MotionIssueRequiresAttention(issue,m.boneIssues)?
+        u8"映射需检查：":u8"未使用扩展轨道：")+issue.track+u8" — "+issue.reason);
+  if(!m.boneIssues.neutral.empty())m.report.push_back(u8"仅归零的未映射骨骼轨道："+std::to_string(m.boneIssues.neutral.size()));
   if(!m.characterFace)m.report.push_back(m.faceSettings.fallback?
     u8"当前角色没有专属表情校准，将使用固定映射":u8"当前角色没有专属表情校准，固定映射兜底已关闭");
   else if(!s_characterBinding.ready)m.report.push_back(m.faceSettings.fallback?
     u8"专属校准尚未匹配当前骨架，将使用固定映射":u8"专属校准尚未匹配当前骨架，固定映射兜底已关闭");
   for(auto &kv:m.morphMap) {
+#if POSER_ENABLE_XXMI_BRIDGE
+    if(ModBridgeUsesMorph(kv.first)){m.report.push_back(u8"用于 mod 联动: "+kv.first);continue;}
+#endif
+    bool material=false;for(const auto &t:kv.second.native)material|=t.index==blush::Channel;
+    if(material)m.report.push_back(u8"原生脸红材质映射（按角色设置）: "+kv.first);
     bool native=false,character=false;
     for(const auto &t:kv.second.native)native|=t.index>=0;
     for(const auto &t:kv.second.character)character|=t.index>=0;
-    if(!character) {
+    if(!character&&!material) {
       if(!native||!m.faceSettings.fallback)m.report.push_back(u8"未映射表情: "+kv.first);
       else m.report.push_back(u8"专属校准未覆盖，使用固定映射: "+kv.first);
     }
@@ -756,13 +1050,16 @@ static void MmdReport() {
 }
 static bool MmdApplyAdaptation(const mmd::RigAdaptation &next, int sourcePreset) {
   auto &m = g_mmd;
-  if (m.session.active || m.loading) return false;
+  if (m.session.active || m.loading || m.preview || s_mmdStartRequest.active || MmdSquadBusy() || g_blenderEditing) {
+    m.status=u8"未应用适配：请先停止播放 / 校准预览，等待文件读取完成并断开 Blender";return false;
+  }
   try {
     auto base = m.reference ? m.baseRig : mmd::StandardRig(
         sourcePreset == 1 ? mmd::BuiltinRigPreset::ExtractedTPose : mmd::BuiltinRigPreset::StandardMmd);
     auto rig = mmd::AdaptRig(base, next);
     m.baseRig = std::move(base); m.rig = std::move(rig);
     m.adaptation = next; m.sourcePreset = sourcePreset;
+    m.adaptationHistoryLoaded=true;m.pendingAdaptation={};m.adaptationRestoreStatus.clear();
     ++m.adaptationRevision;
     MmdReport();
     m.status = u8"骨架适配已应用；下次播放使用新设置";
@@ -775,13 +1072,17 @@ static bool MmdApplyAdaptation(const mmd::RigAdaptation &next, int sourcePreset)
 static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTarget = 0) {
   auto &m = g_mmd;
   const bool sizingPreset = kind == 7 || kind == 8;
-  if (m.loading || (sizingPreset ? m.preview : (m.session.active || MmdSquadBusy())))
-    return;
+  const bool saving = kind == 4 || kind == 8;
+  if (m.loading || s_mmdClosing.load() || RuntimeClosing() || poser_close::Closing()) return;
+  if (!saving && (sizingPreset ? m.preview :
+      (m.preview || m.session.active || s_mmdStartRequest.active || MmdSquadBusy() || g_blenderEditing))) {
+    m.status=u8"请停止播放或校准预览、断开 Blender 后再载入文件";return;
+  }
+  if(kind==3){m.pendingAdaptation={};m.adaptationRestoreStatus.clear();}
   if (sizingPreset && (motionTarget < 0 || motionTarget > 4)) return;
   if (kind == 8 && motionTarget && !m.squadMotion[motionTarget - 1].independent) {
     m.status = u8"请先开启该队员的独立动作校准，再保存"; return;
   }
-  s_mmdClosing.store(false);
   HWND owner = g_gameHwnd;
   nlohmann::json saved;
   if (kind == 8) {
@@ -794,7 +1095,8 @@ static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTa
     saved = mmd::AdaptationJson(m.adaptation, m.sourcePreset, m.ikMode);
     saved["motion_amplitude"] = mmd::AmplitudeJson(m.amplitude);
     saved["motion_calibration"] = mmd::MotionCalibrationJson(m.motionCalibration);
-    saved["native_cloth"] = mmd::NativeClothJson({s_skirtHipRadiusDelta.load(),s_clothAutoEnabled.load(),s_collisionGeometry.load(),s_clothRibbonDamping.load(),s_clothLightness,s_clothHairStrength});
+    saved["native_cloth"] = mmd::NativeClothJson({s_skirtHipRadiusDelta.load(),ClothEnhancementSetting().load(),s_collisionGeometry.load(),s_clothRibbonDamping.load(),s_clothLightness,s_clothHairStrength,
+      s_clothTurnStrength,s_clothRibbonStrength,s_clothBeltStrength,s_clothAccessoryStrength,s_clothAttachmentContacts});
     saved["requires_pmx"] = m.reference;
     // Portable source structure check, never store a required local PMX path.
     if (m.reference) {
@@ -803,10 +1105,14 @@ static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTa
     }
   }
   auto presetDir = MmdConfigDirectory() / (sizingPreset ? L"motion-presets" : L"rig-presets");
-  m.loader = std::async(std::launch::async, [kind, owner, path, saved, presetDir, motionTarget]() {
+  const bool needsDialog=path.empty();
+  if(needsDialog&&s_mmdDialogBusy.exchange(true)) {m.status=u8"文件选择窗口已打开";return;}
+  const uint64_t resourceSerial=kind==5?++g_mmdShared.musicRequest:0;
+  try {
+  m.loader = std::async(std::launch::async, [kind, owner, path, saved, presetDir,needsDialog,resourceSerial,motionTarget]() {
+    struct DialogLease {bool owned;~DialogLease(){if(owned)s_mmdDialogBusy.store(false);}} dialog{needsDialog};
     MmdLoadResult result;
-    result.kind = kind;
-    result.motionTarget = motionTarget;
+    result.kind = kind;result.resourceSerial=resourceSerial;result.motionTarget=motionTarget;
     try {
       auto selected = path;
       const auto folderHistory = presetDir.parent_path() / L"file-dialogs.json";
@@ -829,7 +1135,12 @@ static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTa
                     OFN_EXPLORER | OFN_ENABLEHOOK;
         if (kind == 3 || kind == 4 || kind == 7 || kind == 8) {
           initialDirectory = mmd::PresetDialogDirectory(folderHistory,kind,presetDir);
-          std::filesystem::create_directories(initialDirectory);
+          std::error_code dirEc;
+          std::filesystem::create_directories(initialDirectory, dirEc);
+          if (!std::filesystem::is_directory(initialDirectory, dirEc)) {
+            initialDirectory = presetDir;
+            std::filesystem::create_directories(initialDirectory, dirEc);
+          }
           ofn.lpstrInitialDir = initialDirectory.c_str();
           ofn.lpstrDefExt = (kind == 7 || kind == 8) ? L"mmdmotion.json" : L"mmdrig.json";
         }
@@ -865,8 +1176,11 @@ static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTa
           f.flush();
           if (!f) throw std::runtime_error(u8"无法写入适配预设");
         }
-        if (!MoveFileExW(temporary.c_str(), selected.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        if (!MoveFileExW(temporary.c_str(), selected.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+          DeleteFileW(temporary.c_str());
           throw std::runtime_error(u8"无法替换适配预设文件");
+        }
+        result.adaptation=saved;
         return result;
       }
       if ((kind == 3 || kind == 7) && std::filesystem::file_size(selected) > 1024 * 1024)
@@ -907,6 +1221,38 @@ static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTa
     return result;
   });
   m.loading = true;
+  } catch(...) {if(needsDialog)s_mmdDialogBusy.store(false);throw;}
+}
+static void MmdRememberAdaptation(const std::string &file,const nlohmann::json &preset) {
+  auto &m=g_mmd;
+  try {
+    mmd::WriteRigPresetHistory(MmdConfigDirectory()/L"last-rig-preset.json",
+                               std::filesystem::u8path(file),preset.value("requires_pmx",false));
+    m.adaptationHistoryLoaded=true;m.pendingAdaptation={};m.adaptationRestoreStatus.clear();
+    m.status+=u8"；重启后自动恢复";
+    Log("[MMD] rig preset remembered: %s",file.c_str());
+  } catch(const std::exception &e) {
+    m.adaptationRestoreStatus=std::string(u8"预设文件已就绪，但无法记住重启配置：")+e.what();
+    m.status+=u8"；"+m.adaptationRestoreStatus;
+  }
+}
+static void MmdRestoreAdaptation() {
+  auto &m=g_mmd;
+  if(!m.adaptationHistoryLoaded) {
+    m.adaptationHistoryLoaded=true;
+    try {m.pendingAdaptation=mmd::ReadRigPresetHistory(MmdConfigDirectory()/L"last-rig-preset.json");}
+    catch(const std::exception &e){m.adaptationRestoreStatus=std::string(u8"无法读取上次适配：")+e.what();}
+  }
+  if(m.pendingAdaptation.file.empty())return;
+  if(m.pendingAdaptation.requiresPmx&&!m.reference) {
+    m.adaptationRestoreStatus=u8"上次适配需要 PMX 参考；请手动选择对应骨架后恢复";return;
+  }
+  if(m.loading||m.preview||m.session.active||s_mmdStartRequest.active||MmdSquadBusy()||g_blenderEditing)return;
+  const auto file=m.pendingAdaptation.file;
+  m.pendingAdaptation={};
+  m.adaptationRestoreStatus=u8"正在恢复上次保存的适配…";
+  MmdBeginLoad(3,std::filesystem::u8path(file));
+  if(m.loading)m.adaptationRestoreStatus=u8"正在恢复上次保存的适配…";
 }
 static void MmdPollLoad() {
   auto &m = g_mmd;
@@ -920,6 +1266,7 @@ static void MmdPollLoad() {
   if (!r.error.empty()) {
     m.status = r.error;
     Log("[MMD] load error file=%s: %s", r.file.c_str(), r.error.c_str());
+    if(r.kind==3||r.kind==4)m.adaptationRestoreStatus=u8"适配文件未完成："+r.error;
     return;
   }
   if (r.kind == 7 || r.kind == 8) {
@@ -943,7 +1290,9 @@ static void MmdPollLoad() {
     return;
   }
   if (r.kind == 5) {
+    if(r.resourceSerial!=g_mmdShared.musicRequest) {m.status=u8"音乐绑定已改变，忽略较早的导入结果";return;}
     m.audio.setClip(std::move(r.music));
+    g_mmdShared.musicBinding.bind(m.actorKey);
     m.musicFile = r.file;
     m.musicError.clear();
     m.musicEnabled = true;
@@ -951,6 +1300,7 @@ static void MmdPollLoad() {
     return;
   }
   if (r.kind == 6) {
+    m.editedCamera.reset();m.editedCameraFile.clear();
     m.cameraTrack=std::move(r.clip.cameras);m.cameraFile=r.file;
     MmdCameraTrackChanged();MmdUpdateDuration();
     m.status=u8"镜头已导入，随动作时间轴播放";
@@ -959,7 +1309,9 @@ static void MmdPollLoad() {
   }
   if (r.kind == 4) {
     m.adaptationFile = r.file;
+    m.adaptationSavedRevision=m.adaptationRevision;
     m.status = u8"适配预设已保存：" + r.file;
+    MmdRememberAdaptation(r.file,r.adaptation);
     return;
   }
   if (r.kind == 3) {
@@ -986,13 +1338,19 @@ static void MmdPollLoad() {
         s_clothRibbonDamping.store(cloth.ribbonDamping);
         s_clothLightness=cloth.lightness;
         s_clothHairStrength=cloth.hairStrength;
+        s_clothTurnStrength=cloth.clothStrength;s_clothRibbonStrength=cloth.ribbonStrength;
+        s_clothBeltStrength=cloth.beltStrength;s_clothAccessoryStrength=cloth.accessoryStrength;
+        s_clothAttachmentContacts=cloth.attachmentContacts;
         ClothBoneQueueCommand(0,!cloth.enhancement);
         s_skirtDirty.store(true);
         m.ikMode = ik; m.adaptationFile = r.file;
+        m.adaptationSavedRevision=m.adaptationRevision;
         m.status = u8"适配预设已载入：" + r.file;
-      }
+        MmdRememberAdaptation(r.file,j);
+      } else m.adaptationRestoreStatus=m.status;
     } catch (const std::exception &e) {
       m.status = std::string(u8"保留原适配：") + e.what();
+      m.adaptationRestoreStatus=m.status;
     }
     return;
   }
@@ -1008,12 +1366,16 @@ static void MmdPollLoad() {
     m.reference = true;
     m.autoScale = true;
     m.referenceFile = r.file;
-  } else if (r.kind == 1)
-    mmd::AppendFace(m.clip, r.clip);
+  } else if (r.kind == 1) {
+    if(m.editedBody)for(const auto &track:r.clip.morphs)m.editedFaceOverrides.insert(track.first);
+    mmd::AppendFace(m.clip,r.clip);
+  }
   else {
     if (!r.clip.cameras.empty()) {
+      m.editedCamera.reset();m.editedCameraFile.clear();
       m.cameraTrack.clear();m.cameraFile.clear();m.cameraSettings.enabled=true;
     }
+    m.editedBody.reset();m.editedBodyFile.clear();m.editedFaceOverrides.clear();
     m.clip = std::move(r.clip);
     m.file = r.file;
     m.timeline.stop();
@@ -1074,28 +1436,26 @@ static std::string MmdPrepareThumbs(mmd::RetargetProfile &profile,bool enabled) 
   if(result.joints<6)status+=u8"；其余关节保留原生相对姿态";
   return status;
 }
-static void MmdCaptureSession() {
+static void (*g_beforeMmdCapture)()=nullptr;
+static void (*g_afterMmdStop)()=nullptr;
+static void BeginActorCloth(void *root) {
+  for (int i=0; i<s_humanBoneCount; ++i) if (s_humanBones[i].humanBone==Head) {
+    float h=GetBoneWorldPos(s_humanBones[i].transform).y-GetBoneWorldPos(root).y;
+    s_clothCharacterHeight=std::isfinite(h)&&h>.1f&&h<5.f?h:1.245f;
+    break;
+  }
+  ClothRequestPlayback(true, !g_frozen);
+}
+#include "game/mmd_body_physics.h"
+static void MmdCaptureSession(bool preserveCurrent=false) {
+  if(g_beforeMmdCapture)g_beforeMmdCapture();
   auto &m = g_mmd;
   auto &s = m.session;
   s = MmdSession{};
   s.active = true;
-  s.bodyOwned = m.preview || !m.clip.bones.empty() || !m.clip.morphs.empty();
+  s.bodyOwned = m.preview || MmdHasBody() || !m.clip.morphs.empty();
   s.cameraSession = ++mmd_camera::nextSession;
-  s.animator = g_charAnimator;
-  s.root = GetCharRootTransform();
-  s.revision = s_bonesRev;
-  s.wasFrozen = g_frozen;
-  s.freezeAccessories = g_freezeAccessories;
-  s.animatorWasEnabled = g_animatorWasEnabled;
-  s.references = std::make_shared<GripReferences>();
-  auto retain = [&](void *object) {
-    if (object && il2cpp_gchandle_new && il2cpp_gchandle_free) {
-      uint32_t handle = il2cpp_gchandle_new(object, false);
-      if (handle) s.references->handles.push_back(handle);
-    }
-  };
-  retain(s.animator);
-  retain(s.root);
+  MmdCaptureOwner(s);
   s.rootPos = GetBoneLocalPos(s.root);
   s.rootRot = GetBoneLocalRot(s.root);
   s.anchorWorldValid=MmdReadMatrix(g_transform_get_localToWorldMatrix,s.root,&s.anchorWorld);
@@ -1103,6 +1463,7 @@ static void MmdCaptureSession() {
     s.anchorWorld=mmd::TRS(GetBoneWorldPos(s.root),GetBoneWorldRot(s.root));
     s.anchorWorldValid=true;
   }
+  s.anchorWorldInverseValid=mmd::Inverse(s.anchorWorld,s.anchorWorldInverse);
   s.cameraBasis=NormQ(mmd::Rotation(s.anchorWorld)*m.mapper.sourceBasis());
   s.cameraHeight=mmd::CameraTargetHeight(m.profile);
   if (m.clip.bones.empty()) {
@@ -1116,89 +1477,68 @@ static void MmdCaptureSession() {
     } else s.cameraBasis=mmd::Rotation(s.anchorWorld);
   }
   if (!s.bodyOwned) return;
-  for (auto &b : s_allBones) {
-    retain(b.transform);
-    s.transforms.push_back({b.transform, GetBoneLocalPos(b.transform),
-                            GetBoneLocalRot(b.transform)});
-  }
-  s.accessories = s_accessoryBones;
-  s.chains = s_accessoryChains;
-  CollectIKComponents();
-  std::set<void *> components;
-  components.insert(g_charAnimator);
-  components.insert(g_charAnimComp);
-  components.insert(s_animatorMono);
-  for (int i = 0; i < s_ikBipedCount; i++)
-    components.insert(s_ikBiped[i]);
-  for (int i = 0; i < s_ikGrounderCount; i++)
-    components.insert(s_ikGrounder[i]);
-  for (int i = 0; i < s_ikLookAtCount; i++)
-    components.insert(s_ikLookAt[i]);
-  for (int i = 0; i < s_ikDamperCount; i++)
-    components.insert(s_ikDamper[i]);
-  for (auto &b : s_accessoryBones)
-    for (void *c : b.physicsComps)
-      components.insert(c);
-  for (void *c : components)
-    if (LiveBehaviour(c)) {
-      retain(c);
-      s.components.push_back({c, MmdEnabled(c)});
-    }
+  MmdCaptureBody(s);
   for(const auto &c:s.components) {
-    auto name=il2cpp_class_get_name(il2cpp_object_get_class(c.component));
+    void *cls=il2cpp_object_get_class(c.component);
+    auto name=cls?il2cpp_class_get_name(cls):nullptr;
     if(name&&!strcmp(name,"GrounderBipedIK")){mmd_terrain::Configure(s.terrain,c.component);break;}
   }
-  g_freezeAccessories = m.freezeCloth;
-  if (!m.preview && !m.freezeCloth) {
-    for (int i=0; i<s_humanBoneCount; ++i) if (s_humanBones[i].humanBone==Head) {
-      float h=GetBoneWorldPos(s_humanBones[i].transform).y-GetBoneWorldPos(s.root).y;
-      s_clothCharacterHeight=std::isfinite(h)&&h>.1f&&h<5.f?h:1.245f;
-      break;
+  MmdBeginBodyPhysics(s,m.freezeCloth,m.preview,preserveCurrent,[] { FreezeCharacter();return true; });
+  if(!preserveCurrent)MmdHideProps(true);
+  // Build humanoid index mapping AFTER FreezeCharacter() -> PinCurrentPose() -> RebuildHumanBones().
+  MmdSyncSessionHumanBoneMap(s, s_allBones);
+  if (!s.wasFrozen && !g_frozen) {
+    for (size_t i = 0; i < s.transforms.size() && i < s.humanBoneForAll.size(); ++i) {
+      int h = s.humanBoneForAll[i];
+      if (h >= 0 && h < s_humanBoneCount && s_humanBones[h].transform == s.transforms[i].transform) {
+        s_humanBones[h].localPos = s.transforms[i].pos;
+        s_humanBones[h].localRot = s.transforms[i].rot;
+      }
     }
-    ClothRequestPlayback(true, !g_frozen);
+    if (s.rootHumanBone >= 0 && s.rootHumanBone < s_humanBoneCount &&
+        s_humanBones[s.rootHumanBone].transform == s.root) {
+      s_humanBones[s.rootHumanBone].localPos = s.rootPos;
+      s_humanBones[s.rootHumanBone].localRot = s.rootRot;
+    }
   }
-  if (g_frozen && !m.freezeCloth)
-    SetAllPhysicsEnabled(true, true);
-  if (!g_frozen)
-    FreezeCharacter();
-  if (m.freezeCloth) {
+  if (!preserveCurrent && m.freezeCloth) {
     CaptureAccessorySnapshot();
     SetAllPhysicsEnabled(false, true);
   }
-  MmdHideProps(true);
+  if(!preserveCurrent)MmdHideProps(true);
   // Publish only after capture/freeze: retain the pre-playback face for Stop.
   // Preparation and T-pose preview also own a neutral expression.
-  SMCMotionNeutral(s.animator);
-  if(!m.preview&&poser_secondary::enabled&&!m.clip.bones.empty())
-    poser_secondary::Prepare(s.secondary,s.animator,poser_secondary::ModelKey(m.profile.model),s_allBones,s.transforms,MmdNow());
+  if(!preserveCurrent)SMCMotionNeutral(s.animator);
+  if(!m.preview&&MmdHasBody()) MmdPrepareSecondary(s,m.profile);
 }
 static void MmdStop(void *nextEntity) {
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
-  SMCClearBindingPreview();
-  if(nextEntity&&g_mmdSquadBridge.characterChanging)g_mmdSquadBridge.characterChanging(nextEntity);
-  else if(g_mmdSquadBridge.stop)g_mmdSquadBridge.stop();
+  MmdPlaybackScope ownerScope;
+  // Stopping this actor never stops the independent squad transport.
   auto &m = g_mmd;
   auto &s = m.session;
   m.timeline.stop();
-  mmd_camera::Stop();
+  if(g_mmdShared.cameraBinding.release(m.actorKey))mmd_camera::Stop();
+  s.clothWaitBudget.Reset();
+  SMCClearBindingPreview();
   ClothRequestPlayback(false);
   MmdCancelStart();
-  m.audio.close();
-  SMCMotionPublish({});
-  poser_gaze::Release(false);
+  if(g_mmdShared.musicBinding.release(m.actorKey))m.audio.close();
   InterlockedExchange(&g_mmdOwnsPose, 0);
   m.preview = false;
-  if (!s.active)
-    return;
+  MmdReleaseVisibility(s);
+  if (!s.active){MmdResumeMovement(s.movement);return;}
+  SMCMotionPublish({});
+  poser_gaze::Release(false,nullptr,SMCGazeContext());
   if (!s.bodyOwned) {
-    s.active=false;s.references.reset();m.status=u8"镜头已停止，等待游戏回调恢复相机";
+    s.active=false;s.references.reset();s_mmdEditorContext.reset();m.status=u8"镜头已停止，等待游戏回调恢复相机";
     return;
   }
   bool ownerAlive = UnityObjAlive(s.animator) && UnityObjAlive(s.root);
   // Handles belong to the recorded actor, never implicitly to the new actor.
   if (ownerAlive)
     for (auto &b : s.transforms)
-      MmdRawPose(b.transform, b.pos, b.rot);
+      MmdRestoreTransform(b);
   // Keep the external writer suppressed until the saved transforms are back.
   poser_secondary::Stop(s.secondary,ownerAlive,false);
   if (!s.wasFrozen) {
@@ -1209,15 +1549,11 @@ static void MmdStop(void *nextEntity) {
       }
   }
   if (ownerAlive) {
-    for (auto &c : s.components) MmdEnable(c.component, c.enabled);
+    MmdRestoreComponents(s);
     for (const auto &prop : s.props) MmdSetActive(prop.object, prop.active);
   }
   if (g_charAnimator == s.animator) {
-    g_frozen = s.wasFrozen;
-    g_freezeAccessories = s.freezeAccessories;
-    g_animatorWasEnabled = s.animatorWasEnabled;
-    s_accessoryBones = s.accessories;
-    s_accessoryChains = s.chains;
+    MmdRestoreEditorPhysics(s);
     if (ownerAlive) CapturePoseSnapshot();
     else {
       // Preserve the pre-playback body pose in memory even if Unity has
@@ -1231,7 +1567,13 @@ static void MmdStop(void *nextEntity) {
           }
     }
   }
+  MmdResumeMovement(s.movement);
   s.active = false;
+  if(g_afterMmdStop)g_afterMmdStop();
+  ownerScope.syncStoppedOwner();
+  if(s_mmdEditorContext)SaveCharStateOnSwitch();
+  if(s_mmdEditorContext) {ResetSMCState(ownerAlive);FreeGripHandle(SMCActiveState()->retainedCore);SMCActiveState()->retainedCore=0;}
+  s_mmdEditorContext.reset();
   s.terrain={};
   s.references.reset();
   m.preview = false;
@@ -1239,26 +1581,70 @@ static void MmdStop(void *nextEntity) {
   Log("[MMD] stopped/restored actor=%p", s.animator);
 }
 static void MmdCharacterChanging(void *nextEntity=nullptr) {
-  // A click made for the incoming selection must survive its delayed Animator
-  // capture. Requests belonging to the outgoing actor never carry over.
-  const auto request=s_mmdStartRequest;const auto target=s_mmdStartEntity;
-  const auto deadline=s_mmdStartDeadline;
-  const bool pending=request.active&&target&&target==nextEntity&&MmdNow()<deadline&&
-      (target!=g_mainCharEntity||!g_mmd.session.active);
-  MmdStop(nextEntity);
-  if(pending) {s_mmdStartRequest=request;s_mmdStartEntity=target;s_mmdStartDeadline=deadline;}
-  auto &m = g_mmd;
-  m.profileRevision = -1;
-  m.profileAnimator = nullptr;
-  m.profile = mmd::RetargetProfile{};
-  m.playbackProfile = mmd::RetargetProfile{};
-  m.thumbStatus.clear();
-  m.calibrationStatus = u8"角色已切换，等待新角色骨架；原角色校准仍保存在文件中";
-  m.status = u8"切换角色已停止动作，等待新角色骨架";
+  // An editor selection is not a transport command. Session targets, imports,
+  // calibration previews and deferred starts remain owned by their actor.
+  (void)nextEntity;
 }
 static bool MmdClothMayAdjustAnchor(void *transform);
+static void MmdSampleBody(double seconds) {
+  auto &m=g_mmd;
+  if(!m.editedBody) {m.mapper.sample(seconds*30,m.scale,m.inPlace,m.height,m.ikMode,m.amplitude,m.motionCalibration,m.mirrorMotion);return;}
+  const auto frame=m.editedBody->sample(seconds);
+  m.editedHasRootRotation=frame.hasRootRotation;
+  m.editedRootRotation=NormQ(Conj(frame.hasAnchor?frame.anchor:Quat{})*frame.rootRotation);
+  if(m.mirrorMotion)m.editedRootRotation=mmd::MirrorX(m.editedRootRotation);
+  m.editedFaces=frame.faces;
+  if(m.playbackProfile.bones.size()!=m.profile.bones.size()||
+     m.playbackProfile.fingerprint.empty()||
+     m.playbackProfile.fingerprint!=m.profile.fingerprint||
+     m.playbackProfile.model!=m.profile.model) {
+    m.playbackProfile=m.profile;
+  } else {
+    m.playbackProfile.roles=m.profile.roles;
+    m.playbackProfile.thumbSourcePalm=m.profile.thumbSourcePalm;
+    m.playbackProfile.thumbSourcePalmValid=m.profile.thumbSourcePalmValid;
+    for(size_t i=0;i<m.profile.bones.size();++i) {
+      auto &dst=m.playbackProfile.bones[i];
+      const auto &src=m.profile.bones[i];
+      dst.parent=src.parent;dst.role=src.role;dst.calibrated=src.calibrated;
+      dst.localPos=src.localPos;dst.localRot=src.localRot;dst.localScale=src.localScale;
+      dst.restPos=src.restPos;dst.restRot=src.restRot;dst.restMatrix=src.restMatrix;
+    }
+  }
+  m.editedScaleTracks.assign(m.profile.bones.size(),false);
+  std::vector<Quat> rotations;rotations.reserve(m.profile.bones.size());
+  std::vector<bool> writes(m.profile.bones.size(),false);
+  for(const auto &b:m.profile.bones)rotations.push_back(b.localRot);
+  for(const auto &b:frame.bones) {
+    if(b.index<0||size_t(b.index)>=m.editedBoneMap.size())continue;
+    int index=m.editedBoneMap[b.index];if(index<0||size_t(index)>=rotations.size())continue;
+    rotations[index]=b.rotation;writes[index]=true;m.playbackProfile.bones[index].localPos=b.position;
+    if(b.hasScale) {m.playbackProfile.bones[index].localScale=b.scale;m.editedScaleTracks[index]=true;}
+  }
+  Quat basis{};
+  if(m.profile.valid()) {
+    auto p=[&](int role){return m.profile.bones[m.profile.roles[role]].restPos;};
+    basis=mmd::BodyBasis(p(13),p(14),p(0),p(10));
+  }
+  Vec3 root=Conj(frame.hasAnchor?frame.anchor:Quat{})*frame.root;
+  m.editedEyes.compose(m.profile,m.playbackProfile,rotations,writes,basis,m.editedScaleTracks,
+                       m.mirrorMotion,false,seconds*30,m.ikMode);
+  if(m.mirrorMotion)root=mmd::MirrorX(root);
+  m.mapper.sampleNative(m.playbackProfile,rotations,writes,root,basis,m.amplitude,m.motionCalibration);
+  if(m.inPlace){m.mapper.output.rootOffset.x=0;m.mapper.output.rootOffset.z=0;}
+  m.mapper.output.rootOffset.y+=m.height;
+}
+static void MmdEnsureHumanBoneForAll(MmdSession &s) {
+  if (s.humanBoneForAll.size() == s_allBones.size() &&
+      s.humanBoneMapRev == s_bonesRev &&
+      s.humanBoneMapCount == s_humanBoneCount)
+    return;
+  MmdSyncSessionHumanBoneMap(s, s_allBones);
+}
+
 static void MmdApplyFrame() {
   if(!ClothOnMainThread())return;
+  MmdPlaybackScope ownerScope;
   auto &m = g_mmd;
   auto &s = m.session;
   if (!s.active || m.preview)
@@ -1268,48 +1654,75 @@ static void MmdApplyFrame() {
     MmdStop();
     return;
   }
+  for(const auto &bone:s_allBones)if(!UnityObjAlive(bone.transform)) {MmdStop();return;}
   double frame = m.timeline.seconds * 30.;
-  if (!s.bodyOwned) {MmdPublishCamera();return;}
+  if (!s.bodyOwned) {MmdApplyVisibility(s,m.clip,frame);MmdPublishCamera();return;}
   if(ClothBlockFirstBodyPose("single-preparation",MmdClothMayAdjustAnchor)) {
     SMCMotionNeutral(s.animator);return;
   }
-  m.mapper.sample(frame, m.scale, m.inPlace, m.height, m.ikMode, m.amplitude, m.motionCalibration);
+  MmdApplyVisibility(s,m.clip,frame);
+  MmdSampleBody(m.timeline.seconds);
   auto &p = m.mapper.output;
   auto world=s.anchorWorld*mmd::TRS(p.rootOffset,{});
-  float ground=m.clip.bones.empty()?0:mmd_terrain::Apply(s.terrain,m.terrain,m.profile,p,world,s.anchorWorld,MmdNow(),m.timeline.seconds);
-  mmd::Matrix anchorInverse;Vec3 groundLocal{};
-  if(mmd::Inverse(s.anchorWorld,anchorInverse))groundLocal=mmd::terrain::Vector(anchorInverse,{0,ground,0});
-  MmdRawPose(s.root, s.rootPos + s.rootRot * (p.rootOffset+groundLocal), s.rootRot);
-  for (size_t i = 0; i < p.write.size(); i++) {
-    if (!p.write[i] || i >= s_allBones.size())
-      continue;
+  if(m.editedBody&&m.editedHasRootRotation)world=mmd::TRS(world.position(),NormQ(mmd::Rotation(s.anchorWorld)*m.editedRootRotation));
+  float ground=!MmdHasBody()?0:mmd_terrain::Apply(s.terrain,m.terrain,m.profile,p,world,s.anchorWorld,MmdSimulationNow(),m.timeline.seconds);
+  Vec3 groundLocal{};
+  if(s.anchorWorldInverseValid)groundLocal=mmd::terrain::Vector(s.anchorWorldInverse,{0,ground,0});
+  const Vec3 rootLocalPos = s.rootPos + s.rootRot * (p.rootOffset+groundLocal);
+  MmdRawPose(s.root, rootLocalPos, s.rootRot);
+  if(m.editedBody&&m.editedHasRootRotation)mmd_camera::Write(g_transform_set_rotation,s.root,mmd::Rotation(world));
+  std::array<bool, 55> roleLocked{};
+  for (int h = 0; h < s_humanBoneCount; ++h)
+    if (s_humanBones[h].locked && s_humanBones[h].humanBone >= 0 && s_humanBones[h].humanBone < 55)
+      roleLocked[s_humanBones[h].humanBone] = true;
+  std::array<bool,2> drivenEyes{};
+  MmdEnsureHumanBoneForAll(s);
+  if (s.rootHumanBone >= 0 && s.rootHumanBone < s_humanBoneCount &&
+      s_humanBones[s.rootHumanBone].transform == s.root) {
+    s_humanBones[s.rootHumanBone].localPos = rootLocalPos;
+    s_humanBones[s.rootHumanBone].localRot =
+        (m.editedBody && m.editedHasRootRotation) ? GetBoneLocalRot(s.root) : s.rootRot;
+  }
+  for (size_t i = 0; i < p.write.size() && i < s_allBones.size(); i++) {
     int role = m.profile.bones[i].role;
+    if(!p.writeBone(i,role,s.previousEyes))continue;
     const auto twistRoles=m.mapper.armTwistRoles(int(i));
-    bool locked = false;
-    for (int h = 0; h < s_humanBoneCount; h++)
-      if (s_humanBones[h].humanBone == role ||
-          (twistRoles[0]>=0 && (s_humanBones[h].humanBone==twistRoles[0] ||
-                               s_humanBones[h].humanBone==twistRoles[1])))
-        locked |= s_humanBones[h].locked;
+    const bool locked =
+        (role >= 0 && role < 55 && roleLocked[role]) ||
+        (twistRoles[0] >= 0 &&
+         ((twistRoles[0] < 55 && roleLocked[twistRoles[0]]) ||
+          (twistRoles[1] >= 0 && twistRoles[1] < 55 && roleLocked[twistRoles[1]])));
     if (locked)
       continue;
+    if(role==21||role==22)drivenEyes[role-21]=p.eyeDriven[role-21];
     void *t = s_allBones[i].transform;
-    MmdRawPose(t, m.profile.bones[i].localPos, p.localRot[i]);
-    for (int h = 0; h < s_humanBoneCount; h++)
-      if (s_humanBones[h].transform == t) {
-        s_humanBones[h].localPos = m.profile.bones[i].localPos;
-        s_humanBones[h].localRot = p.localRot[i];
-      }
+    const auto position=m.editedBody?m.playbackProfile.bones[i].localPos:m.profile.bones[i].localPos;
+    MmdRawPose(t, position, p.localRot[i]);
+    if(m.editedBody&&i<m.editedScaleTracks.size()&&m.editedScaleTracks[i])
+      MmdWriteBoneScale(s,i,m.playbackProfile.bones[i].localScale);
+    int h = i < s.humanBoneForAll.size() ? s.humanBoneForAll[i] : -1;
+    if (h >= 0 && h < s_humanBoneCount && s_humanBones[h].transform == t) {
+      s_humanBones[h].localPos = position;
+      s_humanBones[h].localRot = p.localRot[i];
+    }
   }
+  s.previousEyes=drivenEyes;
   SMCMotionFrame face;
-  face.gazeCamera=poser_gaze::motionLock;face.gazeStrength=poser_gaze::motionStrength;
+  face.gazeCamera=g_mmd.gazeCamera;face.gazeStrength=g_mmd.gazeStrength;
   face.active = true; // Missing tracks mean zero weights, including body-only VMDs.
   face.animator = s.animator;
   face.generation=s_faceGeneration;
   face.settings=m.faceSettings;
   face.profile=m.characterFace;
   for(auto &kv:m.morphMap) {
-    float sample=mmd::SampleMorph(m.clip.morphs.at(kv.first),frame);
+    float sample=0.f;
+    if(m.editedBody&&m.editedBody->hasFaces&&!m.editedFaceOverrides.count(kv.first)) {
+      auto it=m.editedFaces.find(kv.first);
+      sample=it!=m.editedFaces.end()?it->second:0.f;
+    } else {
+      auto mit=m.clip.morphs.find(kv.first);
+      if(mit!=m.clip.morphs.end())sample=mmd::SampleMorph(mit->second,frame);
+    }
     mmd_face_bindings::Apply(kv.second,sample,face,[&](int id) {
       return m.characterFace&&s_characterProfile==m.characterFace&&s_characterBinding.ready&&
         s_characterBindingGeneration==s_faceGeneration&&id<int(s_characterBinding.usable.size())&&s_characterBinding.usable[id];
@@ -1317,7 +1730,7 @@ static void MmdApplyFrame() {
   }
   for (int e = 0; e < 2; e++) {
     int idx = m.profile.roles[21 + e];
-    if (idx >= 0 && p.write[idx]) {
+    if (idx >= 0 && drivenEyes[e]) {
       face.active = true;
       face.eyeDriven[e] = true;
       face.eyes[e] = s_allBones[idx].transform;
@@ -1328,39 +1741,87 @@ static void MmdApplyFrame() {
   // Body samples can also contain eyes and can run after CameraManager. Apply
   // this sample's gaze last without waiting for the next SMC mailbox consume.
   SMCGazeTick(&face);
-  ClothService(true,MmdClothMayAdjustAnchor,frame);
-  m.timeline.holdClock(g_clothPlaybackGate.Holding(1u,s_clothRequestGeneration),MmdNow());
-  ClothTurnSubmit(m.profile,s_allBones,m.timeline.seconds,s.terrain.epoch,
-      m.timeline.state==mmd::PlayState::Playing&&!m.timeline.clockHeld,!m.clip.bones.empty());
-  poser_secondary::Tick(s.secondary,s.animator,poser_secondary::ModelKey(m.profile.model),s_allBones,s.transforms,
-      MmdNow(),m.timeline.seconds,s.terrain.epoch,m.timeline.state==mmd::PlayState::Playing&&!m.timeline.clockHeld,!m.clip.bones.empty());
+  SubmitActorPhysics(m.profile,MmdClothMayAdjustAnchor,m.timeline.seconds,s.terrain.epoch,MmdHasBody(),&m.timeline,&s);
   MmdPublishCamera();
 }
-static bool MmdClothMayAdjustAnchor(void *transform) {
-  if (!transform || transform==g_mmd.session.root) return false;
+static bool ClothMayAdjustAccessory(void *transform,void *root) {
+  if (!transform || transform==root) return false;
   for (int i=0;i<s_humanBoneCount;++i) if (s_humanBones[i].transform==transform) return false;
   for (const auto &b:s_accessoryBones) if (b.transform==transform && b.locked) return false;
+  return true;
+}
+static bool MmdClothMayAdjustAnchor(void *transform) {
+  if (!ClothMayAdjustAccessory(transform,g_mmd.session.root)) return false;
   for (size_t i=0;i<s_allBones.size() && i<g_mmd.mapper.output.write.size();++i)
     if (s_allBones[i].transform==transform && g_mmd.mapper.output.write[i]) return false;
   return true;
 }
-// 衣物增强的准备阶段会按住播放时钟（timeline.holdClock）。准备能不能推进，取决于
-// gate 里存的 owner 是否还等于当前的 ClothHostEntity()——从角色列表换编辑目标之后
-// 这个值就变了（g_mainCharEntity 被清空、只换 g_charAnimator），准备永远推进不了；
-// 而 Waiting 一直算"按住"，播放就永远停在第 0 帧。
-// 这里放行两道：owner 不匹配立刻放弃；准备太久也放弃——先让动作能播。
-// 准备最多等这么久；到点还没好才放弃（放弃=这次不带增强，动作照播）。
+// Freeze can prepare cloth before a playback exists. Its preparation age must
+// not consume the playback timeout or downgrade the next MMD session.
+// Keep the bounded playback fallback, restoring native leases before resuming.
 constexpr uint64_t kMmdClothGateTimeoutMs = 8000;
+static void MmdLogClothPreparationTimeout(uint64_t elapsed, uint64_t now) {
+  std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+  const auto &gate=g_clothPlaybackGate;
+  Log("[MMD] cloth timeout actorSlot=%u ticket=%llu playbackWaitMs=%llu preparationAgeMs=%llu reason=%s requested=%d frozen=%d accessoriesFrozen=%d active=%d releasing=%d failed=%d discoveryComplete=%d components=%d",
+      s_clothActorIndex,gate.Ticket(),elapsed,gate.Elapsed(now),
+      s_ClothActorRequest.Get().preparationReason,int(s_clothRequested),int(g_frozen),
+      int(g_freezeAccessories),int(s_cloth.active),int(s_cloth.releasing),int(s_cloth.failed),
+      int(s_cloth.discovery.complete),s_cloth.count);
+  Log("[MMD] cloth timeout auto waiting=%d deferred=%d skipped=%d pending=%d stopRequested=%d resolved=%d noMatch=%d session=%llu generation=%llu command=%u tid=%lu gameTid=%lu",
+      int(s_clothAutoWaiting),int(s_clothAutoDeferred),int(s_clothAutoSkipped),int(s_clothBone.pending),
+      int(s_clothBone.stopRequested),int(s_clothBoneResolved),int(s_clothBoneNoMatch),
+      s_clothBone.owner.session,s_clothBone.owner.generation,s_clothBone.command,
+      GetCurrentThreadId(),s_clothThreadId?s_clothThreadId():0);
+  // Worker-owned strings/results are published by done. Do not read them while
+  // generation is running, call Unity, or take the worker's installed-data lock.
+  const auto logJob=[](const char *kind,const std::shared_ptr<eiem_cloth_asset::Job> &job) {
+    if(!job) {Log("[MMD] cloth timeout job=%s exists=0",kind);return;}
+    const bool done=job->done.load(std::memory_order_acquire);
+    Log("[MMD] cloth timeout job=%s exists=1 done=%d cancelled=%d matchesCurrent=%d foreground=%d session=%llu generation=%llu command=%u components=%zu renderers=%zu",
+        kind,int(done),int(job->cancel.load(std::memory_order_acquire)),
+        int(eiem_cloth_asset::JobMatches(*job,s_clothBone.owner.session,s_clothBone.owner.generation,
+            s_clothBone.command,s_clothBone.owner.backend,s_clothBone.owner.character)),
+        int(job->foreground),job->session,job->generation,job->command,
+        job->query.cloths.size(),job->query.renderers.size());
+    if(done)Log("[MMD] cloth timeout job=%s elapsedMs=%llu indexMs=%llu generationMs=%llu cacheHit=%d generated=%zu error=%s",
+        kind,job->elapsedMs,job->indexMs,job->generationMs,int(job->cacheHit),
+        job->result?job->result->profiles.size():0,job->error.empty()?"none":job->error.c_str());
+  };
+  const auto autoJob=s_clothAutoJob,prefetchJob=s_clothPrefetch.job;
+  logJob("auto",autoJob);logJob("prefetch",prefetchJob);
+  for(int n=0;n<s_cloth.count&&n<ClothCapacity;++n) {
+    const auto &i=s_cloth.instances[n];const auto &o=i.last.state;
+    Log("[MMD] cloth timeout component=%s instance=%d phase=%d reason=%s startupMs=%llu observed=%d observationAgeMs=%llu readable=%d process=%d valid=%d running=%d enabled=%d processEnabled=%d active=%d culled=%d paused=%d skip=%d weight=%g ratio=%g readFailure=%s",
+        i.name,i.ref.id.instance,int(i.startup.phase),i.startup.reason,i.startup.elapsed,
+        int(i.startup.seenObservation),now>=i.lastObservedAt?now-i.lastObservedAt:0,
+        int(o.readable),int(o.process),int(o.valid),int(o.running),int(o.enabled),
+        int(o.processEnabled),int(o.active),int(o.culled),int(o.paused),int(o.skip),
+        i.last.weight,i.last.ratio,i.last.readFailure);
+  }
+}
 static void MmdExpireClothPlaybackGate() {
   auto &gate=g_clothPlaybackGate;
   const auto state=gate.State();
+  const uint64_t now=GetTickCount64();
+  auto &wait=g_mmd.session.clothWaitBudget;
+  const bool live=s_ClothActorRequest.Get().live.active();
+  const bool playbackWaiting=(live || (g_mmd.session.active&&g_mmd.session.bodyOwned&&
+      !g_mmd.preview&&!g_mmd.freezeCloth)) && gate.Holding(1u,s_clothRequestGeneration);
+  wait.Observe(gate.Ticket(),now,playbackWaiting);
   // 只记状态跳变，量很小；正常情况下这些行是排查这类问题唯一的线索。
-  static int lastState=-1;
+  int &lastState=g_mmd.lastClothGateState;
   if(int(state)!=lastState) {
     lastState=int(state);
-    Log("[MMD] cloth gate state=%d held=%d reason=%s",int(state),
+    Log("[MMD] actor=%s cloth gate state=%d held=%d reason=%s",g_mmd.actorKey.c_str(),int(state),
         int(gate.Holding(1u,s_clothRequestGeneration)),
         s_ClothActorRequest.Get().preparationReason);
+  }
+  if(gate.Fallback()) {
+    // Restore temporary native bone leases before allowing motion to resume.
+    if(state!=eiem_playback::Preparation::Idle&&!ClothBonePending()&&!ClothBoneLeased())
+      gate.FinishFallback();
+    return;
   }
   if(state==eiem_playback::Preparation::Idle||state==eiem_playback::Preparation::Ready)
     return;
@@ -1372,11 +1833,14 @@ static void MmdExpireClothPlaybackGate() {
     ClothRequestPlayback(true);
     return;
   }
-  const uint64_t elapsed=gate.Elapsed(GetTickCount64());
-  if(elapsed<kMmdClothGateTimeoutMs)return;
+  if(!(live && state==eiem_playback::Preparation::Failed) && !wait.Expired(now,kMmdClothGateTimeoutMs))return;
+  const uint64_t elapsed=wait.Elapsed(now);
+  if(!live) MmdLogClothPreparationTimeout(elapsed,now);
   Log("[MMD] cloth preparation gave up after %llu ms (state=%d) -> playing without enhancement",
       (unsigned long long)elapsed,int(state));
-  gate.Cancel();
+  gate.BeginFallback();
+  ClothRelease("single-playback-preparation-timeout");
+  if(!ClothBonePending()&&!ClothBoneLeased())gate.FinishFallback();
 }
 static bool MmdStart() {
   SMCClearBindingPreview();
@@ -1406,20 +1870,29 @@ static bool MmdStart() {
     m.timeline.play(MmdNow());
     return true;
   }
-  if (m.clip.bones.empty()) {
+  if (!MmdHasBody()) {
     if (!g_charAnimator || !UnityObjAlive(g_charAnimator))
       return false;
     m.profile = MmdCurrentProfile();
     m.profileRevision = -1;
   } else if (!MmdPrepareProfile())
     return false;
+  if(m.editedBody) {
+    const auto &clip=*m.editedBody;
+    if(!clip.frames.empty()&&std::any_of(clip.frames.front().bones.begin(),clip.frames.front().bones.end(),[](const auto &b){return b.hasScale;})&&
+       (!g_transform_get_localScale||!g_transform_set_localScale)) {m.status=u8"当前游戏骨骼缩放接口不可用，无法播放含缩放的 Blender 动作";return false;}
+    if(!MmdBindEditedSkeleton())return false;
+  }
   m.playbackProfile=m.profile;
-  m.thumbStatus=m.clip.bones.empty()?std::string{}:MmdPrepareThumbs(m.playbackProfile,m.adaptation.characterThumbs);
+  m.thumbStatus=(m.editedBody||m.clip.bones.empty())?std::string{}:MmdPrepareThumbs(m.playbackProfile,m.adaptation.characterThumbs);
   if (!m.clip.bones.empty() || !m.clip.morphs.empty())
     m.mapper.bind(m.rig, m.clip, m.playbackProfile, mmd::AdaptedRoles(m.adaptation), m.adaptation.tracks);
-  if (!m.clip.bones.empty() && m.autoScale)
+  if (!m.editedBody && !m.clip.bones.empty() && m.autoScale)
     m.scale = m.mapper.suggestedScale;
+  if(m.editedBody)MmdSampleBody(0);
   MmdCaptureSession();
+  if((m.editedCamera||!MmdCameraKeys().empty())&&m.cameraSettings.enabled)g_mmdShared.cameraBinding.bind(m.actorKey);
+  if(g_mmdShared.musicBinding.key.empty())g_mmdShared.musicBinding.bind(m.actorKey);
   MmdExpireClothPlaybackGate();
   m.timeline.holdClock(g_clothPlaybackGate.Holding(1u,s_clothRequestGeneration),MmdNow());
   InterlockedExchange(&g_mmdOwnsPose, 1);
@@ -1442,10 +1915,13 @@ static void MmdSeekOrStart(double seconds) {
 static bool MmdWantsClothPlayback() {
   const auto &m=g_mmd;
   return m.session.active ? (m.session.bodyOwned && !m.preview && !m.freezeCloth)
-      : (g_frozen && !g_freezeAccessories && !MmdSquadBusy());
+      : !MmdSquadBusy() && ((g_frozen && !g_freezeAccessories) ||
+          (s_ClothActorRequest.Get().live.active() && !(g_frozen && g_freezeAccessories)));
 }
-static void MmdTick() {
+static void MmdTickOne() {
+  MmdPlaybackScope ownerScope;
   try {
+    MmdVisibilityDrain();
     auto &m = g_mmd;
     if(MmdSquadOwnsPose()||m.preview||m.loading||
        (m.session.active&&m.timeline.state==mmd::PlayState::Playing))SMCClearBindingPreview();
@@ -1453,13 +1929,17 @@ static void MmdTick() {
     MmdLoadFaceSettings();
     MmdPollCharacterFaces();
     MmdPollLoad();
+    MmdRestoreAdaptation();
+#if POSER_ENABLE_XXMI_BRIDGE
+    ModBridgeService();
+#endif
     MmdSelectCameraSettings();
     if(m.preview && m.session.active && m.session.animator==g_charAnimator)
       SMCMotionNeutral(m.session.animator);
     if(m.calibrateRequested&&ClothOnMainThread()&&!m.session.active&&!MmdSquadBusy()) {
       m.calibrateRequested=false;MmdPrepareProfile();
     }
-    if(g_mmdSquadBridge.tick && g_mmdSquadBridge.tick())return;
+
     if (s_mmdStartRequest.active && ClothOnMainThread()) {
       const auto request=s_mmdStartRequest;
       if (MmdStart()) {
@@ -1474,6 +1954,8 @@ static void MmdTick() {
       MmdStop();
       return;
     }
+    if(m.session.movement&&!m.session.movement->maintain())
+      throw std::runtime_error(u8"角色移动组件已变化或锁定失效，已停止动作并恢复状态");
     MmdExpireClothPlaybackGate();
     m.timeline.holdClock(g_clothPlaybackGate.Holding(1u,s_clothRequestGeneration),MmdNow());
     if (MmdOwnsPose()) {
@@ -1492,7 +1974,57 @@ static void MmdTick() {
 }
 // Reset keeps the playback anchor and holds frame zero; Stop restores the pose
 // captured before playback. Pausing never captures or replaces that session.
+static std::vector<std::unique_ptr<MmdPlayer>> &s_retiredPlayers=*new std::vector<std::unique_ptr<MmdPlayer>>;
+static void MmdTick() {
+  if(g_mmdOfflineRecording||(g_blenderTick&&g_blenderTick()))return;
+  if(g_mmdSquadBridge.tick&&g_mmdSquadBridge.tick())return;
+  auto &players=s_mmdPlayers.all();
+  for(auto it=players.begin();it!=players.end();) {
+    auto &m=*it->second;
+    if(m.actor&&!UnityObjAlive(m.actor)) {
+      {MmdPlayerScope playerScope(m);MmdStop();
+        if(m.editorFace) {SMCActorScope face(m.editorFace.get());ResetSMCState(false);}
+      }
+      auto face=s_retainedSMC.find(m.actor);
+      if(face!=s_retainedSMC.end()&&face->second==m.editorFace.get())s_retainedSMC.erase(face);
+      m.context.reset();m.contextReferences.reset();m.editorFace.reset();
+      g_charStates.erase(it->first);
+      if(s_selectedMmd==&m) {
+        s_selectedMmd=&players.at("").operator*();s_activeMmd=s_selectedMmd;s_clothActorIndex=0;
+      }
+      s_retiredPlayers.push_back(std::move(it->second));it=players.erase(it);continue;
+    }
+    if(&m==s_selectedMmd||m.context) {MmdPlayerScope playerScope(m);MmdTickOne();}
+    ++it;
+  }
+  s_retiredPlayers.erase(std::remove_if(s_retiredPlayers.begin(),s_retiredPlayers.end(),[](auto &m) {
+    return (!m->loader.valid()||m->loader.wait_for(std::chrono::seconds(0))==std::future_status::ready)&&
+      (!m->faceLoader.valid()||m->faceLoader.wait_for(std::chrono::seconds(0))==std::future_status::ready);
+  }),s_retiredPlayers.end());
+}
+static void MmdClearActors() {
+  s_activeMmd=&s_mmdPlayers.select("");s_selectedMmd=s_activeMmd;s_clothActorIndex=0;
+  auto &players=s_mmdPlayers.all();
+  for(auto it=players.begin();it!=players.end();) {
+    if(it->first.empty()){++it;continue;}
+    it->second->context.reset();it->second->contextReferences.reset();it->second->editorFace.reset();
+    s_retiredPlayers.push_back(std::move(it->second));it=players.erase(it);
+  }
+}
+static void MmdStopAll() {
+  if(g_mmdSquadBridge.stop)g_mmdSquadBridge.stop();
+  for(auto &entry:s_mmdPlayers.all()) {
+    auto &m=*entry.second;MmdPlayerScope playerScope(m);MmdStop();
+    if(m.editorFace) {
+      SMCActorScope face(m.editorFace.get());ResetSMCState(UnityObjAlive(m.actor));
+      FreeGripHandle(m.editorFace->retainedCore);m.editorFace->retainedCore=0;
+    }
+  }
+}
 static void MmdPlaybackCommand(int command, bool allowSquad = true) {
+  MmdPlaybackScope ownerScope;
+  if(g_mmdOfflineRecording){g_mmd.status=u8"正在录制，请先停止录制再操作播放器";return;}
+  if(g_blenderEditing && command!=2) {g_mmd.status=u8"Blender 编辑中，请在 Blender 时间轴控制预览或先断开";return;}
   // A live single session/calibration always owns transport. An idle squad
   // selection must never swallow pause/stop for the character on screen.
   if(allowSquad && !g_mmd.session.active && !g_mmd.preview && !s_mmdStartRequest.active &&

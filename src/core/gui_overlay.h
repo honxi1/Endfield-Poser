@@ -1,5 +1,7 @@
 #pragma once
 
+#include "clean_view_state.h"
+
 // 精简自 {EIEM}/src/gui.h：只保留 D3D11 + DComp 透明覆盖窗 + ImGui 渲染循环。
 // 业务面板由外部提供 DrawPoserGui()，本文件不关心任何游戏逻辑。
 
@@ -23,11 +25,25 @@
 #include "il2cpp_api.h"
 #include "frame_driver.h"
 #include "build_features.h"
+#include "tool_close_state.h"
+#include "layered_readback.h"
+#include "overlay_device.h"
+#include "recording_display.h"
 #include "config.h"   // g_guiToggleVK / g_screenshotVK / 相机速度
 #include "user_agreement.h"
 #include "math/hotkey_state.h"
 #include "editor/panel_scale.h"
+#include "interaction/companion.h"
 static bool g_overlayPanelsDraw=true;
+// Only the admitted game callback inspects the binding. The overlay thread
+// needs a single flag to decide whether Alt should wake the hidden window.
+static std::atomic<bool> g_grabOverlayAvailable{false};
+// Renewed only by an admitted live local session. The window becomes
+// passive again if the game stops driving callbacks.
+static std::atomic<ULONGLONG> g_desktopHudUntil{0},g_desktopViewUntil{0};
+static std::atomic<bool> g_desktopFocusLost{false};
+static bool g_desktopFocus=false;
+static bool g_overlayHandlesOnly=false;
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -50,6 +66,7 @@ static void SetGuiShutdownFn(void (*fn)()) { g_guiShutdownFn = fn; }
 
 static HWND g_gameHwnd = nullptr;
 static HWND g_guiHwnd = nullptr;
+static HANDLE g_guiThreadHandle=nullptr,g_hotkeyThreadHandle=nullptr;
 
 static bool GameClientRectOnScreen(RECT &rect) {
   POINT origin{};
@@ -73,9 +90,7 @@ static ImGuiCond LayoutCond() {
 static bool g_inputTakeMouse = false;  // 指针落在 ImGui 窗口内容上
 static bool g_inputHoverGizmo = false; // 指针悬停在旋转盘环上
 static bool g_inputDragging = false;   // gizmo 拖拽中：必须持续吃，否则松开消息丢给游戏
-// 当前光标是否真的自由（lockState == None）。既包括按住 Alt 时我们强制放开的，
-// 也包括游戏自己放开的情况（摄影模式、菜单等）。判定规则：光标出来了就该能点
-// 面板，不必再额外按 Alt。
+// 游戏已放开光标或允许可见光标在窗口内移动。插件不修改锁定状态。
 static bool g_cursorFreeNow = false;
 static std::atomic<bool> g_inputWantsText{false};
 // 左键在我们窗口按下且尚未松开：拖拽/点选期间必须一直吃鼠标，否则松开消息会丢给
@@ -129,7 +144,7 @@ static volatile LONG g_hotkeyCaptureVK = 0;
 static volatile LONG g_hotkeyCaptureCtrl = 0;
 
 static DWORD WINAPI HotkeyPollThread(LPVOID) {
-  poser::HotkeyEdge toggleEdge,freezeEdge,mmdEdges[4];
+  poser::HotkeyEdge toggleEdge,freezeEdge,cleanEdge,escapeEdge,mmdEdges[4];
   bool prevLBtn = false;
   static bool prevAll[256] = {};
   int lastCapture = 0;
@@ -195,6 +210,8 @@ static DWORD WINAPI HotkeyPollThread(LPVOID) {
       // 捕获期间不触发正常热键
       toggleEdge.down = (GetAsyncKeyState(g_guiToggleVK) & 0x8000) != 0;
       freezeEdge.down = (GetAsyncKeyState(g_freezeVK) & 0x8000) != 0;
+      cleanEdge.down=(GetAsyncKeyState(g_cleanViewVK)&0x8000)!=0;
+      escapeEdge.down=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
       for(int i=0;i<4;++i) mmdEdges[i].down=(GetAsyncKeyState(g_mmdHotkeyVK[i])&0x8000)!=0;
       Sleep(5);
       continue;
@@ -221,6 +238,11 @@ static DWORD WINAPI HotkeyPollThread(LPVOID) {
       InterlockedIncrement(&g_hotkeyToggleReq);
     if (freezeEdge.sample(f,poser_agreement::Allowed() && allowed(g_freezeVK,g_freezeCtrl)))
       InterlockedIncrement(&g_hotkeyFreezeReq);
+    const bool clean=(GetAsyncKeyState(g_cleanViewVK)&0x8000)!=0&&(!g_cleanViewCtrl||ctrl);
+    if(cleanEdge.sample(clean,poser_agreement::Allowed()&&allowed(g_cleanViewVK,g_cleanViewCtrl)))
+      poser_clean_view::Toggle();
+    if(escapeEdge.sample((GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0,ourFocus))
+      poser_clean_view::Request(poser_clean_view::Visible);
     Sleep(5);
   }
   return 0;
@@ -479,7 +501,9 @@ static LRESULT CALLBACK GuiWndProc(HWND hWnd, UINT msg, WPARAM wParam,
   // HTTRANSPARENT，点击与移动直接落给游戏（面板开着也能转镜头、走位）。
   // 拖拽中强制吃：否则松开左键的消息会丢给游戏，手柄会卡在拖拽态。
   if (msg == WM_NCHITTEST) {
-    bool take = g_guiVisible &&
+    if(g_desktopFocus && g_desktopViewUntil.load()>GetTickCount64()) return HTCLIENT;
+    bool take = g_overlayHandlesOnly ? (g_cursorFreeNow && (g_inputDragging || g_inputHoverGizmo)) :
+                g_guiVisible &&
                 (g_inputDragging || g_inputMouseHeld ||
                  ((g_cursorFreeNow || g_inputWantsText.load()) && (g_inputTakeMouse || g_inputHoverGizmo)));
     int route = take ? 1 : 0;
@@ -489,10 +513,14 @@ static LRESULT CALLBACK GuiWndProc(HWND hWnd, UINT msg, WPARAM wParam,
     }
     return take ? HTCLIENT : HTTRANSPARENT;
   }
-  if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
-    g_inputMouseHeld = true;
-  else if (msg == WM_LBUTTONUP)
-    g_inputMouseHeld = false;
+  if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP) {
+    // ImGui can defer mouse movement queued after a button transition. Feed
+    // the signed client coordinates carried by this click before the backend.
+    if (ImGui::GetCurrentContext())
+      ImGui::GetIO().AddMousePosEvent(float(static_cast<short>(LOWORD(lParam))),
+                                      float(static_cast<short>(HIWORD(lParam))));
+    g_inputMouseHeld = msg != WM_LBUTTONUP;
+  }
   // Alt frees the game cursor. Windows labels typed characters WM_SYSCHAR
   // while it is held; a focused editor still needs those digits/punctuation.
   if (msg == WM_SYSCHAR && g_inputWantsText.load()) {
@@ -735,16 +763,20 @@ static DWORD GuiThreadBody(LPVOID) {
       Log("[GUI] toggle -> visible=%d", (int)g_guiVisible);
     }
 
-    // 只有「面板打开 且 按住 Alt」时才把覆盖层显示出来（此时它接管鼠标/键盘）。
-    // 其余时间窗口直接隐藏：既不渲染也不参与命中测试，游戏拿到全部输入。
-    // 原因：HTTRANSPARENT 只能把命中转给"同一线程"的下层窗口，覆盖层在本进程
-    // 自建线程上、游戏窗口在主线程，跨线程放行等于把点击吞掉（实测游戏点不动）。
+    // 收起面板后仅已授权的全身抓取可以用 Alt 唤起五点层。
     bool altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const HWND foreground=GetForegroundWindow();
+    g_overlayHandlesOnly=!g_guiVisible && altHeld && g_grabOverlayAvailable.load() &&
+        (foreground==g_gameHwnd || foreground==g_guiHwnd);
     // click_through 模式：面板打开就常驻显示，靠分层穿透把鼠标让给游戏；
     // 默认模式：只有按住 Alt（或拖拽中）才显示覆盖层，其余时间整窗隐藏。
     g_overlayPanelsDraw=g_guiVisible &&
       (g_clickThrough || altHeld || g_inputDragging || g_inputWantsText.load() || !poser_agreement::Allowed());
-    bool shouldShow = !IsIconic(g_gameHwnd) && g_overlayPanelsDraw;
+    const bool caption=companion::captionUntil.load()>tickNow &&
+      (foreground==g_gameHwnd || foreground==g_guiHwnd);
+    const bool desktop=g_desktopHudUntil.load()>tickNow &&
+      (foreground==g_gameHwnd || foreground==g_guiHwnd);
+    bool shouldShow = !IsIconic(g_gameHwnd) && (g_overlayPanelsDraw || g_overlayHandlesOnly || caption || desktop);
     static int s_showLogged = -1;
     if ((int)shouldShow != s_showLogged) {
       s_showLogged = (int)shouldShow;
@@ -777,12 +809,18 @@ static DWORD GuiThreadBody(LPVOID) {
                      SWP_NOACTIVATE);
       }
     } else if (s_panelShown) {
+      // A hidden window may never receive the matching button-up.
+      if (g_inputMouseHeld) ImGui::GetIO().AddMouseButtonEvent(0,false);
+      if (GetCapture()==g_guiHwnd) ReleaseCapture();
+      g_inputMouseHeld=g_inputTakeMouse=g_inputDragging=g_inputHoverGizmo=false;
       SetWindowPos(g_guiHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
       ShowWindow(g_guiHwnd, SW_HIDE);
       s_panelShown = false;
       // 隐藏时若还停在"输入框抢焦点"状态：恢复 NOACTIVATE 并把焦点还给游戏
-      if (g_inputWantsText) {
+      if (g_inputWantsText || g_desktopFocus) {
+        if(g_desktopFocus) g_desktopFocusLost=true;
+        g_desktopFocus=false;
         g_inputWantsText = false;
         LONG ex = GetWindowLongW(g_guiHwnd, GWL_EXSTYLE);
         SetWindowLongW(g_guiHwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
@@ -791,6 +829,7 @@ static DWORD GuiThreadBody(LPVOID) {
         Log("[INPUT] overlay hidden -> keyboard back to game");
       }
     }
+    recording_display::Tick(g_gameHwnd,g_guiHwnd);
     if (!s_panelShown) {
       // 隐藏覆盖层时仍跑游戏逻辑（冻结维持/IK写回/控制文件）
       Sleep(1);
@@ -838,9 +877,9 @@ static DWORD GuiThreadBody(LPVOID) {
     }
     ImGui::NewFrame();
 
-    __try { DrawPoserGui(); } __except (1) {
-      Log("[GUI] DrawPoserGui exception code=0x%X", GetExceptionCode());
-    }
+    static std::atomic<uintptr_t> lastDrawException{0};
+    __try { DrawPoserGui(); }
+    __except (LogNativeException("DrawPoserGui", GetExceptionInformation(), lastDrawException)) {}
 
     // ---- 输入路由 + 文字输入焦点 ----
     {
@@ -851,27 +890,40 @@ static DWORD GuiThreadBody(LPVOID) {
       // 面板/关节/旋转环上（或正在拖拽）时才关掉穿透，把这次交互留给覆盖层。
       // 放在这里（DrawPoserGui 之后）是关键：用的是**本帧**的 hover 状态，
       // 快一帧都不行 —— 否则快速移到旋转环上立刻点击，那一下会被判成点游戏。
-      if(!g_overlayPanelsDraw)SetOverlayClickThrough(true);
+      const bool ownView=desktop && !g_desktopFocusLost && g_desktopViewUntil.load()>GetTickCount64() &&
+          (GetForegroundWindow()==g_guiHwnd || GetForegroundWindow()==g_gameHwnd);
+      if(ownView)SetOverlayClickThrough(false);
+      else if(g_overlayHandlesOnly)
+        SetOverlayClickThrough(!(g_cursorFreeNow && (g_inputHoverGizmo || g_inputDragging)));
+      else if(!g_overlayPanelsDraw)SetOverlayClickThrough(true);
       else if (g_clickThrough) {
         bool overInteractive = g_inputTakeMouse || g_inputHoverGizmo ||
                                g_inputDragging || g_inputMouseHeld;
         SetOverlayClickThrough(!((g_cursorFreeNow || wantText) && overInteractive));
       } else SetOverlayClickThrough(false);
-      if (wantText != g_inputWantsText) {
+      if (wantText != g_inputWantsText || ownView!=g_desktopFocus) {
+        g_desktopFocus=ownView;
         g_inputWantsText = wantText;
         LONG ex = GetWindowLongW(g_guiHwnd, GWL_EXSTYLE);
-        if (wantText) {
+        if (wantText || ownView) {
           // 输入框聚焦：临时允许激活并抢焦点，让 WM_CHAR/WM_KEYDOWN 进 ImGui
           SetWindowLongW(g_guiHwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
           SetForegroundWindow(g_guiHwnd);
           SetFocus(g_guiHwnd);
-          Log("[INPUT] text field focused -> keyboard to overlay");
+          Log("[INPUT] keyboard to overlay (view=%d)",int(ownView));
         } else {
           SetWindowLongW(g_guiHwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
           if (GetForegroundWindow() == g_guiHwnd && IsWindow(g_gameHwnd))
             SetForegroundWindow(g_gameHwnd);
-          Log("[INPUT] text field blurred -> keyboard back to game");
+          Log("[INPUT] keyboard back to game");
         }
+      }
+      // A denied focus request or the game reclaiming its window must not
+      // leave an invisible overlay swallowing clicks or moving the camera.
+      if(ownView && GetForegroundWindow()!=g_guiHwnd) {
+        g_desktopFocusLost=true;
+        g_desktopViewUntil=0;
+        SetOverlayClickThrough(true);
       }
     }
 
@@ -888,7 +940,7 @@ static DWORD GuiThreadBody(LPVOID) {
 #if POSER_ENABLE_LAYERED_OVERLAY
     if (g_layeredOverlay) {
       PresentLayered();
-      // Pose updates run on the game callback / independent fallback.
+      // Pose updates run on verified game callbacks.
     } else
 #endif
     {
@@ -897,6 +949,7 @@ static DWORD GuiThreadBody(LPVOID) {
   }
 
   Log("[GUI] Shutting down...");
+  recording_display::Shutdown();
   StopGameFrameDriver();
   if (g_guiShutdownFn) {
     __try {
@@ -932,13 +985,22 @@ static DWORD WINAPI GuiThread(LPVOID arg) {
 }
 
 static void StartGuiThread() {
-  if (RuntimeClosing() || g_guiRunning) return;
+  if (RuntimeClosing() || poser_close::Closing() || g_guiRunning) return;
+  if(g_guiThreadHandle) {
+    if(WaitForSingleObject(g_guiThreadHandle,0)!=WAIT_OBJECT_0)return;
+    CloseHandle(g_guiThreadHandle);g_guiThreadHandle=nullptr;
+  }
+  if(g_hotkeyThreadHandle) {
+    if(WaitForSingleObject(g_hotkeyThreadHandle,0)!=WAIT_OBJECT_0)return;
+    CloseHandle(g_hotkeyThreadHandle);g_hotkeyThreadHandle=nullptr;
+  }
   g_guiRunning = true;
   if (!g_hotkeyPollRun) {
     g_hotkeyPollRun = 1;
-    CreateThread(nullptr, 0, HotkeyPollThread, nullptr, 0, nullptr);
+    g_hotkeyThreadHandle=CreateThread(nullptr, 0, HotkeyPollThread, nullptr, 0, nullptr);
   }
-  CreateThread(nullptr, 0, GuiThread, nullptr, 0, nullptr);
+  g_guiThreadHandle=CreateThread(nullptr, 0, GuiThread, nullptr, 0, nullptr);
+  if(!g_guiThreadHandle){g_guiRunning=false;g_hotkeyPollRun=0;}
 }
 
 static void StopGuiThread() {

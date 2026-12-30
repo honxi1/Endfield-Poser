@@ -3,6 +3,11 @@
 #include "config.h"
 #include "game/mmd_player.h"
 #include "editor/panel_mmd_adaptation.h"
+#include "editor/panel_character_calibration.h"
+#include "editor/panel_mmd_motion_issues.h"
+#if POSER_ENABLE_XXMI_BRIDGE
+#include "editor/panel_mod_bridge.h"
+#endif
 #include "imgui.h"
 #include "editor/panel_mmd_face_bindings.h"
 
@@ -13,6 +18,44 @@ static void DrawMmdFile(const std::string &path) {
   ImGui::TextWrapped("%s", slash == std::string::npos ? path.c_str() : path.c_str() + slash + 1);
   if (ImGui::IsItemHovered())
     ImGui::SetTooltip("%s", path.c_str());
+}
+
+static void DrawMmdActorSelector(bool compact = false) {
+  static bool requested=false;
+  if(!requested){ScanSceneForCharacters();requested=true;}
+  const char *selected=compact?u8"当前角色":u8"当前编辑角色（刷新可查看场上人物）";
+  for(int i=0;i<g_rosterCharCount;++i)if(g_rosterChars[i].animator==g_charAnimator)
+    selected=g_rosterChars[i].display[0]?g_rosterChars[i].display:g_rosterChars[i].name;
+  const bool busy=(g_rosterCanSwitch&&!g_rosterCanSwitch())||(MmdSquadBusy()&&!MmdSquadOwnsPose());
+  ImGui::BeginDisabled(busy);
+  if(compact)ImGui::SetNextItemWidth(-poser_ui::Scale(80));
+  if(ImGui::BeginCombo(u8"编辑角色",selected)) {
+    bool any=false;
+    for(int i=0;i<g_rosterCharCount;++i) {
+      const auto &actor=g_rosterChars[i];
+      if(actor.active!=1||!UnityObjAlive(actor.animator))continue;
+      any=true;ImGui::PushID(i);
+      const bool current=actor.animator==g_charAnimator;
+      if(ImGui::Selectable(actor.display[0]?actor.display:actor.name,current)&&!current)RosterSwitchEditTarget(i);
+      if(current)ImGui::SetItemDefaultFocus();
+      ImGui::PopID();
+    }
+    if(!any)ImGui::TextDisabled(u8"未找到场上人物，请刷新");
+    ImGui::EndCombo();
+  }
+  if(ImGui::SmallButton(u8"刷新场上人物"))ScanSceneForCharacters();
+  ImGui::EndDisabled();
+  if(compact) {
+    ImGui::SameLine();
+    ImGui::Checkbox(u8"角色列表",&g_showRoster);
+  }
+  if(busy)ImGui::TextWrapped(u8"等待录制、捕获或 Blender 编辑结束后切换。");
+  if(g_rosterSelectPending>=0)ImGui::TextDisabled(u8"正在切换编辑角色…");
+  else if(g_rosterScanPending)ImGui::TextDisabled(u8"正在读取场上人物…");
+  if(!compact) {
+    ImGui::TextWrapped(u8"这里只切换正在编辑的角色；摄像头、冻结和第一人称各自保持原目标。控制舞蹈时请选回舞者。");
+    ImGui::Separator();
+  }
 }
 
 static void DrawMmdHotkeyHints() {
@@ -67,7 +110,7 @@ static bool DrawMmdAmplitude(mmd::MotionAmplitude &a, int scope) {
     }
     ImGui::TreePop();
   }
-  ImGui::TextWrapped(u8"全身与部位强度相乘；100% 保留原动作。");
+  ImGui::TextWrapped(u8"全身与部位强度相乘；100%% 保留原动作。");
 
   // Both active and paused players sample these settings on the game thread.
   return changed;
@@ -77,21 +120,8 @@ static bool DrawMmdAmplitude(mmd::MotionAmplitude &a, int scope) {
 
 static void DrawMmdSecondaryControls() {
   poser_secondary::LoadSettings();
-  ImGui::Checkbox(u8"衣物惯性物理增强",&s_clothTurnEnabled);
-  if(s_clothTurnEnabled) {
-    ImGui::SliderFloat(u8"衣物惯性强度",&s_clothTurnStrength,0,2,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"控制衣物、尾巴、耳部和挂件的惯性响应，头发使用下方独立强度。暂停后自然收敛；冻结衣物时不生效。单人和多人共用此设置。");
-    ImGui::SliderFloat(u8"头发惯性强度",&s_clothHairStrength,0,3,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"独立控制头发对跳跃、移动和转身的响应，也缩放轻盈度带来的额外受力。默认 1，0 仅关闭额外惯性，保留游戏原有物理。支持双击输入和随适配预设保存；单人和多人共用。原有约束及受力上限仍然保留。");
-    ImGui::SameLine();if(ImGui::SmallButton(u8"复位##hairStrength"))s_clothHairStrength=1;
-    float lightness=s_clothLightness*100.f;
-    if(ImGui::SliderFloat(u8"衣物轻盈度",&lightness,0,100,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))
-      s_clothLightness=lightness*.01f;
-    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"0%% 不增加空气响应。提高后，转身、横移和跳跃更容易带动衣物、头发和尾巴；上升时滞后，下落时向上飘。耳部和挂件响应较小。停下后自然回落，原有重力不变。可随适配预设保存。");
-    ImGui::SameLine();if(ImGui::SmallButton(u8"复位##clothLightness"))s_clothLightness=0;
-  }
-  ImGui::Checkbox(u8"第二骨骼物理增强",&poser_secondary::enabled);
-  if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"仅用于单人和多人 MMD 动作播放。暂停保持，拖动清除惯性，停止恢复。");
+  if(ImGui::Checkbox(u8"第二骨骼物理增强",&poser_secondary::enabled))poser_secondary::SaveSettings();
+  if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"与联动面板共用开关。MMD 暂停保持，拖动清除惯性，停止恢复。");
   if(poser_secondary::enabled) {
     ImGui::SliderFloat(u8"第二骨骼摆动强度",&poser_secondary::strength,0,3,"%.2f",ImGuiSliderFlags_AlwaysClamp);
     if(ImGui::TreeNode(u8"第二骨骼方向与回弹")) {
@@ -103,32 +133,51 @@ static void DrawMmdSecondaryControls() {
       ImGui::SliderFloat(u8"回弹阻尼",&c.damping,.25f,1.5f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
       float angle=c.angleLimit*57.29578f;
       if(ImGui::SliderFloat(u8"摆动角度上限",&angle,0,34,"%.1f°",ImGuiSliderFlags_AlwaysClamp))c.angleLimit=angle/57.29578f;
-      ImGui::TextWrapped(u8"功能已内置，仅在 MMD 动作中响应身体运动。单人、多人分别计算；暂停保持，拖动清除惯性。");
+      ImGui::TextWrapped(u8"MMD 单人、多人分别计算。Engine 触摸也会使用这里的强度和位移上限。");
       ImGui::TreePop();
     }
   }
+  if(poser_secondary::enabled) {
   if(ImGui::SmallButton(u8"保存第二骨骼物理设置"))poser_secondary::SaveSettings();
   ImGui::SameLine();if(ImGui::SmallButton(u8"复位参数##secondary")){poser_secondary::settings={};poser_secondary::strength=1;}
   if(!poser_secondary::settingsStatus.empty())ImGui::TextWrapped(u8"%s",poser_secondary::settingsStatus.c_str());
+  }
+  ImGui::Separator();
+  ImGui::Checkbox(u8"衣物惯性物理增强",&s_clothTurnEnabled);
+  if(s_clothTurnEnabled && ImGui::TreeNode(u8"衣物、头发与饰物参数")) {
+    ImGui::SliderFloat(u8"衣物惯性强度",&s_clothTurnStrength,0,2,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"控制大块衣物、尾巴与耳部的惯性响应。按实际挂点的身体运动驱动；头发、飘带、腰带和挂件可分别调节。暂停后自然收敛，冻结衣物时不生效。单人和多人共用。");
+    ImGui::SameLine();if(ImGui::SmallButton(u8"复位##clothTurnStrength"))s_clothTurnStrength=1;
+    ImGui::SliderFloat(u8"头发惯性强度",&s_clothHairStrength,0,3,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"独立控制头发对跳跃、移动和转身的响应，也缩放轻盈度带来的额外受力。默认 1，0 仅关闭额外惯性，保留游戏原有物理。支持双击输入和随适配预设保存；单人和多人共用。原有约束及受力上限仍然保留。");
+    ImGui::SameLine();if(ImGui::SmallButton(u8"复位##hairStrength"))s_clothHairStrength=1;
+    if(ImGui::TreeNode(u8"饰物惯性")) {
+      auto gain=[](const char *name,float &value){ImGui::PushID(name);
+        ImGui::SliderFloat(name,&value,0,2,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SameLine();if(ImGui::SmallButton(u8"复位"))value=1;ImGui::PopID();};
+      gain(u8"飘带强度",s_clothRibbonStrength);gain(u8"腰带 / 绳带强度",s_clothBeltStrength);
+      gain(u8"挂件强度",s_clothAccessoryStrength);
+      ImGui::TextWrapped(u8"默认 1；0 关闭该类额外惯性，保留原有物理。按部件名称和实际挂点识别，未能确认挂点的饰物保留原有响应。");
+      ImGui::TreePop();
+    }
+    float lightness=s_clothLightness*100.f;
+    if(ImGui::SliderFloat(u8"衣物轻盈度",&lightness,0,100,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))
+      s_clothLightness=lightness*.01f;
+    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"0%% 不增加空气响应。提高后，转身、横移和跳跃更容易带动衣物、头发和尾巴；上升时滞后，下落时向上飘。耳部和挂件响应较小。停下后自然回落，原有重力不变。可随适配预设保存。");
+    ImGui::SameLine();if(ImGui::SmallButton(u8"复位##clothLightness"))s_clothLightness=0;
+    ImGui::TreePop();
+  }
+  ImGui::Checkbox(u8"饰物层间碰撞",&s_clothAttachmentContacts);
+  if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"仅补充能确认内外关系的饰物与衣物碰撞，保留已有碰撞。停止后恢复；不支持的部件保留原有物理。可随适配预设保存。");
+  if(s_clothAttachmentContacts)ImGui::TextDisabled(u8"层间碰撞：已补充 %u 组，%u 个部件保留原处理",s_clothAttachments.pairs,s_clothAttachments.skipped);
+
 }
 static void DrawMmdCloth() {
-  if (!ImGui::CollapsingHeader(u8"衣物物理"))
-    return;
   auto &m = g_mmd;
-  DrawMmdSecondaryControls();
-  if(poser_secondary::enabled)ImGui::TextWrapped(u8"第二骨骼：%s",m.session.secondary.status.c_str());
-  if(s_clothTurnEnabled) {
-    ImGui::TextWrapped(u8"衣物惯性：%s",s_clothTurn.status);
-    ImGui::TextDisabled(u8"衣物 %u / 头发 %u / 尾巴 %u / 耳部 %u / 挂件 %u",s_clothTurn.clothing,s_clothTurn.hair,s_clothTurn.tail,s_clothTurn.ears,s_clothTurn.accessories);
-    ImGui::TextDisabled(u8"其中碰撞增强部件：%u",s_clothTurn.enhancedCount);
-    ImGui::TextWrapped(u8"%s",s_clothTurn.nativeStatus);
-  }
   if (ImGui::Checkbox(u8"冻结头发 / 衣物", &m.freezeCloth) && m.session.active && m.session.bodyOwned) {
-    g_freezeAccessories = m.freezeCloth;
-    if (m.freezeCloth)
-      CaptureAccessorySnapshot();
-    SetAllPhysicsEnabled(!m.freezeCloth, true);
+    MmdUpdateAccessoryFreeze(m.freezeCloth);
   }
+  DrawMmdSecondaryControls();
   s_collisionInspect.store(true);
   const auto ui = CollisionGetUi();
   if(g_mmd.timeline.clockHeld) {
@@ -136,14 +185,23 @@ static void DrawMmdCloth() {
       ImGui::TextWrapped(u8"衣物准备失败，动作与音乐已保持。可停止重试，或关闭服装增强。%s",s_ClothActorRequest.Get().preparationReason);
     else ImGui::TextWrapped(u8"正在准备衣物，动作与音乐将在就绪后同步开始。");
   }
-  bool enabled = s_clothAutoEnabled.load();
+  const bool enhancementAvailable=ClothSourceAvailable();
+  bool enabled = enhancementAvailable && ClothEnhancementSetting().load();
+  ImGui::BeginDisabled(!enhancementAvailable);
   if (ImGui::Checkbox(u8"服装碰撞增强", &enabled))
     ClothBoneQueueCommand(ui.session, !enabled);
+  ImGui::EndDisabled();
+  if(!enhancementAvailable)
+    ImGui::TextWrapped(u8"无法验证当前衣物资源，使用原有物理。");
+  else if(enabled && ClothInstalledOnly())
+    ImGui::TextWrapped(u8"按当前游戏资源逐件匹配，未通过验证的部位沿用原有物理。");
 
   if (g_mmd.freezeCloth)
     ImGui::TextWrapped(u8"衣物已冻结：取消“冻结头发 / 衣物”后启用动态模拟。");
   else if (ui.boneRestoring || s_cloth.releasing)
     ImGui::TextWrapped(u8"正在恢复原有衣物，请稍候。");
+  else if (s_clothCompatibilityIssue.load())
+    ImGui::TextWrapped(u8"衣物增强暂不可用，使用原有物理。动作与镜头仍可播放，增强开关设置已保留。");
   else if (ui.autoPreparing)
     ImGui::TextWrapped(u8"正在准备当前服装，期间保留原有物理。");
   else if (s_cloth.failed)
@@ -152,6 +210,8 @@ static void DrawMmdCloth() {
     const int applied =
         ui.authoredApplied + ui.autoConnectionsApplied + ui.autoSkinApplied + ui.autoPartialApplied;
     ImGui::Text(u8"已增强 %d 个部位；保留原有物理 %d 个部位", applied, ui.autoPreserved);
+    if(ui.compatibilityPreserved)
+      ImGui::TextWrapped(u8"%d 个特殊部位暂用原有物理，等待新版游戏适配。",ui.compatibilityPreserved);
     if (enabled && !applied && !ui.boneBusy)
       ImGui::TextWrapped(u8"暂无可用增强，使用角色原有物理。");
   } else
@@ -162,7 +222,7 @@ static void DrawMmdCloth() {
   if (ImGui::SliderFloat(u8"飘带减振", &damping, 0, 100, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
     s_clothRibbonDamping.store(damping * .01f);
   ImGui::EndDisabled();
-  ImGui::TextWrapped(u8"停止后调整减振，下次播放生效；默认 30%。");
+  ImGui::TextWrapped(u8"停止后调整减振，下次播放生效；默认 30%%。");
   if (ImGui::TreeNode(u8"高级：碰撞体尺寸")) {
     int geometry = s_collisionGeometry.load();
     if (ImGui::Combo(u8"尺寸模式", &geometry, u8"腿根半径补偿\0游戏原始尺寸（默认）\0")) {
@@ -178,13 +238,23 @@ static void DrawMmdCloth() {
     }
     ImGui::TreePop();
   }
+  if(ImGui::TreeNode(u8"物理状态详情")) {
+  if(poser_secondary::enabled)ImGui::TextWrapped(u8"第二骨骼：%s",m.session.secondary.status.c_str());
+  if(s_clothTurnEnabled) {
+    ImGui::TextWrapped(u8"衣物惯性：%s",s_clothTurn.status);
+    ImGui::TextDisabled(u8"衣物 %u / 头发 %u / 尾巴 %u / 耳部 %u / 挂件 %u",s_clothTurn.clothing,s_clothTurn.hair,s_clothTurn.tail,s_clothTurn.ears,s_clothTurn.accessories);
+    ImGui::TextDisabled(u8"其中碰撞增强部件：%u",s_clothTurn.enhancedCount);
+    ImGui::TextWrapped(u8"%s",s_clothTurn.nativeStatus);
+  }
+    ImGui::TreePop();
+  }
   ImGui::TextWrapped(u8"服装变形异常时关闭增强；不能保证消除全部穿模。");
 }
 static bool DrawMmdCameraSettings(double seconds, float targetHeight) {
   auto &m = g_mmd;
   auto &s = m.cameraSettings;
   const auto &keys = MmdCameraKeys();
-  bool changed = false;
+  bool changed = ImGui::Checkbox(u8"镜像镜头（左右翻转）", &s.mirror);
   int origin = int(s.origin);
   if (ImGui::Combo(u8"镜头原点", &origin, u8"固定播放起点\0跟随角色位移\0")) {
     s.origin = mmd::CameraOrigin(origin);
@@ -258,10 +328,55 @@ static bool DrawMmdCameraSettings(double seconds, float targetHeight) {
     MmdUpdateDuration();
   return changed;
 }
+static void DrawFirstPersonControls(bool playback,bool squad=false) {
+  if(!ImGui::CollapsingHeader(playback?u8"MMD 第一人称":u8"第一人称视角",
+                        playback?0:ImGuiTreeNodeFlags_DefaultOpen))return;
+  auto &s=first_person::EditorSettings();
+  bool changed=false;
+  ImGui::BeginDisabled(playback&&!mmd_camera::ready);
+  changed|=ImGui::Checkbox(playback?u8"播放时使用第一人称":u8"日常第一人称",playback?&s.mmdEnabled:&s.enabled);
+  ImGui::EndDisabled();
+  if(playback) {
+    if(squad) {
+      int member=s.member+1;
+      if(ImGui::Combo(u8"观看队员",&member,u8"当前操控角色\0第 1 位\0第 2 位\0第 3 位\0第 4 位\0")) {
+        s.member=member-1;changed=true;
+      }
+    }
+  }
+  {
+    int direction=s.followHead?0:1;
+    if(ImGui::Combo(u8"观看方向",&direction,u8"跟随动作头部\0游戏鼠标环视\0")){s.followHead=direction==0;changed=true;}
+  }
+  if(!playback) {
+    if(ImGui::Button(u8"重新绑定此角色头骨"))first_person::RequestEditorTarget();
+    ImGui::TextWrapped("%s",first_person::targetStatus.c_str());
+    if(ImGui::Checkbox(u8"第一人称优先于 MMD 镜头",&s.preferFirstPerson))first_person::PublishEditor(true);
+    changed|=ImGui::SliderFloat(u8"镜头平滑",&s.smoothingSeconds,0.f,.30f,"%.2f s");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip(u8"0 关闭平滑。鼠标环视不受旋转平滑影响。");
+  }
+  changed|=ImGui::Checkbox(u8"隐藏自身头部",&s.hideHead);
+  changed|=ImGui::SliderFloat3(u8"眼睛偏移（右／上／前）",&s.offset.x,-.6f,.6f,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+  changed|=ImGui::SliderFloat(u8"俯仰修正",&s.pitch,-45,45,"%.1f deg",ImGuiSliderFlags_AlwaysClamp);
+  changed|=ImGui::SliderFloat(u8"左右朝向微调",&s.yaw,-45,45,"%.1f deg");
+  changed|=ImGui::SliderFloat(u8"倾斜微调",&s.roll,-45,45,"%.1f deg");
+  changed|=ImGui::SliderFloat(u8"视野角度",&s.fov,25,110,"%.1f deg",ImGuiSliderFlags_AlwaysClamp);
+  if(ImGui::Button(u8"复位第一人称参数")) {
+    auto defaults=first_person::ActorSettings{};s.offset=defaults.offset;s.pitch=defaults.pitch;s.fov=defaults.fov;
+    s.yaw=s.roll=0;s.hideHead=defaults.hideHead;s.followHead=defaults.followHead;changed=true;
+  }
+  if(changed)first_person::PublishEditor();
+  ImGui::TextWrapped(playback?u8"优先于固定跟踪和动作镜头；暂停、拖动或隐藏面板后仍生效。停止后结束 MMD 第一人称，日常视角开关保持原设置。":
+    u8"保留游戏鼠标环视；第一人称中不显示骨骼操作叠加层。MMD 播放视角在播放器的“镜头与音乐”中独立开启。");
+  if(squad)ImGui::TextWrapped(u8"选择的队员必须参与播放；可在播放或暂停时切换观看队员。");
+  ImGui::TextWrapped("%s",first_person::status.load());
+  if(!playback&&s.enabled)ImGui::TextWrapped("%s",mmd_camera::status.load());
+}
 static void DrawFixedCameraControls() {
   if(!ImGui::CollapsingHeader(u8"固定跟踪镜头"))return;
   auto &s=mmd_camera::fixedSettings;static mmd::FixedCameraStore store;
-  const auto path=MmdConfigDirectory()/L"fixed-camera.json";store.load(path,s);
+  static const auto path=MmdConfigDirectory()/L"fixed-camera.json";
+  if(!store.loaded)store.load(path,s);
   bool enabled=mmd_camera::fixedEnabled.load(),changed=false;
   ImGui::BeginDisabled(!mmd_camera::ready||!g_charAnimator);
   if(ImGui::Checkbox(u8"锁定当前角色",&enabled))mmd_camera::SetFixed(enabled,g_charAnimator);
@@ -279,12 +394,11 @@ static void DrawFixedCameraControls() {
   ImGui::SameLine();if(ImGui::Button(u8"保存跟踪参数"))store.save(path,s);
   if(changed&&mmd_camera::fixedEnabled)mmd_camera::SetFixed(true,mmd_camera::fixedRequest.actor);
   ImGui::TextWrapped(u8"保持开启时的拍摄方向，跟随角色位移；勾选“不跟踪跳跃”可锁定高度。无需镜头文件；暂停、停止动作或关闭面板后继续跟踪。关闭跟踪或切人后恢复原相机。");
-  ImGui::TextWrapped(u8"开启时优先于 VMD 镜头。焦点跟随取景点；非物理相机按 35mm 画幅换算焦距。");
+  ImGui::TextWrapped(u8"开启时优先于 VMD 镜头；第一人称开启时暂时让位。焦点跟随取景点；非物理相机按 35mm 画幅换算焦距。");
   ImGui::TextWrapped("%s",mmd_camera::fixedStatus.load());
   if(!store.status.empty())ImGui::TextWrapped("%s",store.status.c_str());
 }
 static void DrawMmdCamera() {
-  DrawFixedCameraControls();
   if (!ImGui::CollapsingHeader(u8"MMD 镜头"))
     return;
   auto &m = g_mmd;
@@ -295,6 +409,7 @@ static void DrawMmdCamera() {
     MmdBeginLoad(6);
   ImGui::SameLine();
   if (ImGui::Button(u8"移除镜头")) {
+    m.editedCamera.reset();m.editedCameraFile.clear();
     m.cameraFile.clear();
     m.cameraTrack.clear();
     m.clip.cameras.clear();
@@ -306,6 +421,16 @@ static void DrawMmdCamera() {
   ImGui::EndDisabled();
   if (m.session.active)
     ImGui::TextDisabled(u8"停止并恢复后可更换镜头文件");
+  if(m.editedCamera) {
+    DrawMmdFile(m.editedCameraFile);
+    ImGui::Checkbox(u8"随动作播放镜头",&s.enabled);
+    ImGui::Checkbox(u8"镜像镜头（左右翻转）",&s.mirror);
+    ImGui::SliderFloat3(u8"镜头偏移",&s.offset.x,-5,5);
+    ImGui::SliderFloat(u8"镜头远近",&s.distanceScale,.05f,10);
+    if(ImGui::SliderFloat(u8"镜头时间偏移",&s.timeOffset,-120,120))MmdUpdateDuration();
+    ImGui::SliderFloat(u8"视角修正",&s.fovOffset,-60,60);
+    return;
+  }
   if (keys.empty()) {
     ImGui::TextWrapped(u8"选择独立镜头 VMD，或打开包含镜头轨道的动作 VMD。也支持只播放镜头。");
     return;
@@ -322,16 +447,143 @@ static void DrawMmdCamera() {
   else if (mmd_camera::request.active && MmdNow() - mmd_camera::lastCallback > 2)
     ImGui::TextWrapped(u8"等待游戏相机更新；尚未确认镜头实际生效。");
 }
+static void DrawMmdBlushStyle() {
+  const std::string current=s_characterProfile?s_characterProfile->key:SMCGazeContext().modelKey;
+  static std::string selected;
+  if(!ImGui::TreeNode(u8"脸红样式"))return;
+  const auto key=selected.empty()?current:selected;
+  auto label=poser_blush::labels.find(key);
+  const char *title=selected.empty()?u8"当前角色":label!=poser_blush::labels.end()?label->second.c_str():key.c_str();
+  if(ImGui::BeginCombo(u8"角色",title)) {
+    if(ImGui::Selectable(u8"当前角色",selected.empty()))selected.clear();
+    for(const auto &entry:poser_blush::labels)
+      if(ImGui::Selectable(entry.second.c_str(),selected==entry.first))selected=entry.first;
+    ImGui::EndCombo();
+  }
+  const auto model=selected.empty()?current:selected;
+  ImGui::BeginDisabled(model.empty());
+  auto profile=poser_blush::ProfileFor(model);
+  int style=profile.style==2?1:0;
+  if(ImGui::Combo(u8"脸红",&style,u8"样式 0（默认）\0样式 2\0")) {
+    profile.style=style==1?2:0;
+    poser_blush::profiles[model]=profile;poser_blush::Save();
+  }
+  ImGui::EndDisabled();
+  ImGui::TextDisabled(u8"跟随动作中的脸红权重；按角色保存，单人与多人共用。");
+  if(!poser_blush::profileError.empty())ImGui::TextWrapped("%s",poser_blush::profileError.c_str());
+  ImGui::TreePop();
+}
+static void DrawMmdFaceSettings() {
+  auto &m=g_mmd;
+  if (ImGui::CollapsingHeader(u8"表情映射与强度", ImGuiTreeNodeFlags_DefaultOpen)) {
+    auto &settings = m.faceSettings;
+    if (m.characterFace) {
+      ImGui::Text(u8"当前角色校准：%s", m.characterFace->label.c_str());
+      if (s_characterBinding.ready)
+        ImGui::Text(u8"可用表情 %d / %d", s_characterBinding.usableCount,
+                    int(m.characterFace->morphs.size()));
+      else
+        ImGui::TextWrapped("%s", s_characterBinding.status.empty() ? u8"等待当前角色中性脸"
+                                                                   : s_characterBinding.status.c_str());
+    } else
+      ImGui::TextWrapped(u8"当前角色没有 MMD 表情校准。");
+    if (m.faceLibraryLoading)
+      ImGui::TextDisabled(u8"正在读取角色校准…");
+    if (!m.faceLibraryError.empty())
+      ImGui::TextWrapped(u8"校准读取失败，已保留原数据：%s", m.faceLibraryError.c_str());
+    float percent = settings.strength * 100;
+    if (ImGui::SliderFloat(u8"整体表情强度", &percent, 0, 200, "%.0f%%"))
+      settings.strength = percent * .01f;
+    if (ImGui::IsItemDeactivatedAfterEdit())
+      MmdSaveFaceSettings();
+    ImGui::SameLine();
+    if (ImGui::SmallButton(u8"复位全部强度")) {
+      settings.strength = 1;
+      settings.gain.fill(1);
+      MmdSaveFaceSettings();
+    }
+    if (ImGui::BeginTable("##faceregions", 3, ImGuiTableFlags_SizingStretchProp)) {
+      ImGui::TableSetupColumn(u8"部位", 0, .65f);
+      ImGui::TableSetupColumn(u8"映射方式", 0, 1.7f);
+      ImGui::TableSetupColumn(u8"独立强度", 0, 1.f);
+      ImGui::TableHeadersRow();
+      for (int r = 0; r < face_mixing::RegionCount; ++r) {
+        ImGui::PushID(r);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(face_mixing::Label(r));
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-1);
+        int mode = int(settings.driver[r]);
+        if (ImGui::Combo("##source", &mode, u8"角色专属映射\0固定表情映射\0关闭\0")) {
+          settings.driver[r] = static_cast<face_mixing::Driver>(mode);
+          MmdSaveFaceSettings();
+          MmdReport();
+        }
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-1);
+        float regionPercent = settings.gain[r] * 100;
+        if (ImGui::SliderFloat("##strength", &regionPercent, 0, 200, "%.0f%%"))
+          settings.gain[r] = regionPercent * .01f;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+          MmdSaveFaceSettings();
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    if (ImGui::SmallButton(u8"全部使用角色专属映射")) {
+      settings.driver.fill(face_mixing::Driver::Character);
+      MmdSaveFaceSettings();
+      MmdReport();
+    }
+    if(ImGui::TreeNode(u8"自动映射与校准")) {
+    ImGui::BeginDisabled(MmdOwnsPose() || m.faceLibraryLoading);
+    if (ImGui::SmallButton(u8"重新读取校准"))
+      MmdReloadCharacterFaces();
+    ImGui::EndDisabled();
+    if (ImGui::Checkbox(u8"专属校准缺失时使用固定映射", &settings.fallback)) {
+      MmdSaveFaceSettings();
+      MmdReport();
+    }
+
+      ImGui::TreePop();
+    }
+    ImGui::TextWrapped(
+        u8"整体和部位强度可以在播放或暂停时调整；可在表情面板的“眼睛朝向”覆盖动作眼神。");
+  }
+  DrawMmdBlushStyle();
+  DrawMmdFaceBindings();
+}
+
+static void DrawBlenderControls();
 static void DrawMmdPanel() {
   auto &m = g_mmd;
   if (!m.show)
     return;
-  const bool wide = ImGui::GetIO().DisplaySize.x >= poser_ui::Scale(1630);
-  poser_ui::NextPanel(u8"MMD 播放器", {wide ? 1130.f : 380.f, wide ? 10.f : 370.f},
+  const bool wide = ImGui::GetIO().DisplaySize.x >= poser_ui::Scale(1670);
+  poser_ui::NextPanel(u8"MMD 播放器", {wide ? 1185.f : 445.f, wide ? 10.f : 480.f},
                      {470, 520}, {360, 300}, g_resetPanelLayoutFrames > 0);
   if (!ImGui::Begin(u8"MMD 播放器", &m.show, g_pinPanels ? ImGuiWindowFlags_NoMove : 0)) {
     ImGui::End();
     return;
+  }
+  DrawMmdActorSelector();
+  ImGui::TextDisabled(u8"音乐绑定：%s",g_mmdShared.musicBinding.key.empty()?u8"未绑定":g_mmdShared.musicBinding.key.c_str());
+  if(ImGui::SmallButton(u8"音乐跟随当前角色")) {++g_mmdShared.musicRequest;g_mmdShared.musicBinding.bind(m.actorKey);MmdSyncAudio();}
+  if(g_rosterSelectPending>=0) {ImGui::End();return;}
+  if(m.session.active&&m.session.animator!=g_charAnimator) {
+    const char *owner=m.profile.model.c_str();
+    for(int i=0;i<g_rosterCharCount;++i)if(g_rosterChars[i].animator==m.session.animator)
+      owner=g_rosterChars[i].display[0]?g_rosterChars[i].display:g_rosterChars[i].name;
+    ImGui::TextWrapped(u8"%s 正在独立播放。当前编辑角色没有单人 MMD 会话；请选回舞者操作暂停、继续或停止。",owner);
+    ImGui::TextWrapped(u8"多名角色同时跳舞使用小队播放器。");
+    ImGui::End();return;
+  }
+  if(g_blenderEditing) {
+    DrawBlenderControls();
+    ImGui::TextWrapped(u8"Blender 编辑动作正在控制角色。请在 Blender 时间轴或上方的 Blender 联动中操作。");
+    if(ImGui::Button(u8"停止并恢复"))MmdStop();
+    ImGui::End();return;
   }
   if (MmdSquadBusy()) {
     ImGui::TextWrapped(u8"多人播放器正在控制小队，请在多人面板暂停或停止。");
@@ -339,43 +591,52 @@ static void DrawMmdPanel() {
     ImGui::End();
     return;
   }
-  try {
-    DrawMmdHotkeyHints();
-    ImGui::Separator();
+  auto runAction = [&](auto &&fn) {
+    try {
+      fn();
+    } catch (const std::exception &e) {
+      MmdStop();
+      m.status = e.what();
+    }
+  };
+  {
     ImGui::BeginDisabled(m.loading || m.session.active);
     if (ImGui::Button(u8"打开 VMD"))
-      MmdBeginLoad(0);
+      runAction([&]() { MmdBeginLoad(0); });
     ImGui::SameLine();
     if (ImGui::Button(u8"追加口型 / 表情 / 眼神"))
-      MmdBeginLoad(1);
+      runAction([&]() { MmdBeginLoad(1); });
     ImGui::EndDisabled();
     if (m.loading)
       ImGui::TextDisabled(u8"正在读取文件…");
-    DrawMmdFile(m.file);
+    DrawMmdFile(m.editedBody?m.editedBodyFile:m.file);
+    if(!m.editedBody&&(!m.clip.bones.empty()||!m.clip.ik.empty()))DrawMmdMotionIssueBanner(0);
     ImGui::BeginDisabled(!MmdHasContent() || m.loading || m.preview);
     if (ImGui::Button(m.timeline.state == mmd::PlayState::Playing ? u8"暂停" : u8"播放")) {
-      MmdPlaybackCommand(m.timeline.state == mmd::PlayState::Playing ? 1 : 0, false);
+      runAction([&]() { MmdPlaybackCommand(m.timeline.state == mmd::PlayState::Playing ? 1 : 0, false); });
     }
     ImGui::SameLine();
     if (ImGui::Button(u8"停止并恢复"))
-      MmdPlaybackCommand(2, false);
+      runAction([&]() { MmdPlaybackCommand(2, false); });
     ImGui::SameLine();
     if (ImGui::Button(u8"重置动作"))
-      MmdPlaybackCommand(3, false);
+      runAction([&]() { MmdPlaybackCommand(3, false); });
     ImGui::SameLine();
     if (ImGui::SmallButton("<")) {
-      MmdSeekOrStart(m.timeline.seconds - 1. / 30);
+      runAction([&]() { MmdSeekOrStart(m.timeline.seconds - 1. / 30); });
     }
     ImGui::SameLine();
     if (ImGui::SmallButton(">")) {
-      MmdSeekOrStart(m.timeline.seconds + 1. / 30);
+      runAction([&]() { MmdSeekOrStart(m.timeline.seconds + 1. / 30); });
     }
     float seconds = float(m.timeline.seconds);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::SliderFloat(u8"##mmdtime", &seconds, 0, float(m.timeline.duration), "%.2f s")) {
-      MmdSeekOrStart(seconds);
+      runAction([&]() { MmdSeekOrStart(seconds); });
     }
     ImGui::Text(u8"帧 %.1f / %.0f", m.timeline.seconds * 30, m.timeline.duration * 30);
+    if(m.session.active&&m.session.visibility.failed)
+      ImGui::TextWrapped(u8"模型显示开关未能应用，详情见日志。");
     if (m.session.active && !m.preview)
       ImGui::TextDisabled(m.timeline.state == mmd::PlayState::Playing ? u8"正在播放"
                           : m.timeline.seconds >= m.timeline.duration ? u8"已到末帧，保持姿态"
@@ -384,11 +645,12 @@ static void DrawMmdPanel() {
     if (ImGui::SliderFloat(u8"播放速度", &speed, .25f, 2.f, "%.2fx")) {
       m.timeline.tick(MmdNow());
       m.timeline.speed = speed;
-      MmdSyncAudio();
+      runAction([&]() { MmdSyncAudio(); });
     }
     ImGui::Checkbox(u8"循环播放", &m.timeline.loop);
     ImGui::SameLine();
     ImGui::Checkbox(u8"原地播放", &m.inPlace);
+    ImGui::SameLine();ImGui::Checkbox(u8"镜像动作", &m.mirrorMotion);
     ImGui::EndDisabled();
     if (MmdOwnsPose()) {
       ImGui::TextDisabled(u8"动作控制中；暂停后可在姿态库保存当前身体姿态");
@@ -402,42 +664,45 @@ static void DrawMmdPanel() {
     }
     ImGui::TextWrapped("%s", m.status.c_str());
     if (m.preview) {
-      ImGui::TextWrapped(u8"手动校准中：用骨骼面板修正 T 姿，再保存或取消。");
-      if (ImGui::Button(u8"确认保存校准"))
-        MmdConfirmCalibration();
-      ImGui::SameLine();
-      if (ImGui::Button(u8"取消校准"))
-        MmdStop();
+      ImGui::TextWrapped(u8"角色标定预览中，请在主面板确认保存或取消。");
+      if (ImGui::Button(u8"前往角色标定"))g_openCharacterCalibration=true;
     }
     ImGui::Separator();
     ImGui::BeginChild("##mmd-options-scroll", ImVec2(0, 0), false);
     if (ImGui::BeginTabBar("##mmd-options")) {
       if (ImGui::BeginTabItem(u8"动作")) {
         ImGui::BeginDisabled(m.loading || m.preview);
+        if (ImGui::Button(u8"动作校准…")) {
+          if (g_mmdSquadBridge.selectSingle) g_mmdSquadBridge.selectSingle();
+          MmdOpenMotionCalibration();
+        }
+        ImGui::BeginDisabled(bool(m.editedBody));
         int ikMode = int(m.ikMode);
         if (ImGui::Combo(u8"动作 IK", &ikMode, u8"跟随动作\0强制开启\0强制关闭\0")) {
           m.ikMode = static_cast<mmd::IkMode>(ikMode);
-          MmdApplyFrame();
+          runAction([&]() { MmdApplyFrame(); });
         }
         if (ImGui::IsItemHovered())
           ImGui::SetTooltip(
               u8"手动覆盖脚部、脚尖及 PMX 的 "
               u8"IK；暂停时也会立即更新姿态。\n关闭后按骨骼旋转播放；开启后使用所选骨架的 IK 目标。");
-        if (ImGui::Checkbox(u8"按角色腿长自动适配位移", &m.autoScale) && m.autoScale && m.session.active)
-          m.scale = m.mapper.suggestedScale;
-        if (!m.autoScale)
-          ImGui::SliderFloat(u8"位移比例", &m.scale, .001f, .3f, "%.4f");
+        ImGui::EndDisabled();
+        if(m.editedBody)ImGui::TextDisabled(u8"已使用 Blender 的骨架姿态；在动作校准中调整位移、关节与四肢比例。");
         ImGui::SliderFloat(u8"高度修正", &m.height, -1, 1, "%.3f");
         ImGui::Checkbox(u8"地形跟随（坡面 / 台阶）", &m.terrain.enabled);
         if (m.terrain.enabled) {
           ImGui::SliderFloat(u8"贴地强度", &m.terrain.strength, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
           ImGui::TextWrapped("%s", m.session.terrain.status);
         }
-        if (ImGui::Button(u8"动作校准…")) {
-          if (g_mmdSquadBridge.selectSingle) g_mmdSquadBridge.selectSingle();
-          MmdOpenMotionCalibration();
+        if(ImGui::TreeNode(u8"自动位移适配")) {
+          ImGui::BeginDisabled(bool(m.editedBody));
+        if (ImGui::Checkbox(u8"按角色腿长自动适配位移", &m.autoScale) && m.autoScale && m.session.active)
+          m.scale = m.mapper.suggestedScale;
+        if (!m.autoScale)
+          ImGui::SliderFloat(u8"位移比例", &m.scale, .001f, .3f, "%.4f");
+          ImGui::EndDisabled();
+          ImGui::TreePop();
         }
-        DrawMmdCloth();
         ImGui::EndDisabled();
         ImGui::EndTabItem();
       }
@@ -446,7 +711,7 @@ static void DrawMmdPanel() {
         if (ImGui::CollapsingHeader(u8"音乐同步")) {
           ImGui::BeginDisabled(m.loading || m.session.active);
           if (ImGui::Button(u8"选择音乐"))
-            MmdBeginLoad(5);
+            runAction([&]() { MmdBeginLoad(5); });
           ImGui::SameLine();
           if (ImGui::Button(u8"移除音乐")) {
             m.audio.setClip({});
@@ -459,18 +724,20 @@ static void DrawMmdPanel() {
           if (m.audio.clip()) {
             DrawMmdFile(m.musicFile);
             ImGui::Text(u8"音乐长度：%.2f 秒", m.audio.clip()->duration());
+            ImGui::Checkbox(u8"播放音乐时静音游戏背景音乐",&m.muteGameMusic);
+            if(!mmd_music_mute::status.empty())ImGui::TextWrapped("%s",mmd_music_mute::status.c_str());
             if (ImGui::Checkbox(u8"随动作播放音乐", &m.musicEnabled)) {
               m.musicError.clear();
-              MmdSyncAudio();
+              runAction([&]() { MmdSyncAudio(); });
             }
             if (ImGui::SliderFloat(u8"音乐音量", &m.musicVolume, 0, 1, "%.2f"))
-              MmdSyncAudio();
+              runAction([&]() { MmdSyncAudio(); });
             if (ImGui::InputFloat(u8"音乐偏移（秒）", &m.musicOffset, .01f, .1f, "%.3f")) {
               if (!std::isfinite(m.musicOffset))
                 m.musicOffset = 0;
               m.musicOffset = mmd::Clamp(m.musicOffset, -600.f, 600.f);
               m.audio.close();
-              MmdSyncAudio();
+              runAction([&]() { MmdSyncAudio(); });
             }
             ImGui::TextWrapped(u8"正值延后音乐，负值提前；变速会同时改变音高。");
           } else
@@ -478,104 +745,46 @@ static void DrawMmdPanel() {
           if (!m.musicError.empty())
             ImGui::TextWrapped("%s", m.musicError.c_str());
         }
+        DrawFixedCameraControls();
+        DrawFirstPersonControls(true);
         ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem(u8"表情")) {
-        if (ImGui::CollapsingHeader(u8"角色表情与强度", ImGuiTreeNodeFlags_DefaultOpen)) {
-          auto &settings = m.faceSettings;
-          if (m.characterFace) {
-            ImGui::Text(u8"当前角色校准：%s", m.characterFace->label.c_str());
-            if (s_characterBinding.ready)
-              ImGui::Text(u8"可用表情 %d / %d", s_characterBinding.usableCount,
-                          int(m.characterFace->morphs.size()));
-            else
-              ImGui::TextWrapped("%s", s_characterBinding.status.empty() ? u8"等待当前角色中性脸"
-                                                                         : s_characterBinding.status.c_str());
-          } else
-            ImGui::TextWrapped(u8"当前角色没有 MMD 表情校准。");
-          if (m.faceLibraryLoading)
-            ImGui::TextDisabled(u8"正在读取角色校准…");
-          if (!m.faceLibraryError.empty())
-            ImGui::TextWrapped(u8"校准读取失败，已保留原数据：%s", m.faceLibraryError.c_str());
-          ImGui::BeginDisabled(MmdOwnsPose() || m.faceLibraryLoading);
-          if (ImGui::SmallButton(u8"重新读取校准"))
-            MmdReloadCharacterFaces();
-          ImGui::EndDisabled();
-          if (ImGui::Checkbox(u8"专属校准缺失时使用固定映射", &settings.fallback)) {
-            MmdSaveFaceSettings();
-            MmdReport();
-          }
-
-          float percent = settings.strength * 100;
-          if (ImGui::SliderFloat(u8"整体表情强度", &percent, 0, 200, "%.0f%%"))
-            settings.strength = percent * .01f;
-          if (ImGui::IsItemDeactivatedAfterEdit())
-            MmdSaveFaceSettings();
-          ImGui::SameLine();
-          if (ImGui::SmallButton(u8"复位全部强度")) {
-            settings.strength = 1;
-            settings.gain.fill(1);
-            MmdSaveFaceSettings();
-          }
-          if (ImGui::BeginTable("##faceregions", 3, ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn(u8"部位", 0, .65f);
-            ImGui::TableSetupColumn(u8"映射方式", 0, 1.7f);
-            ImGui::TableSetupColumn(u8"独立强度", 0, 1.f);
-            ImGui::TableHeadersRow();
-            for (int r = 0; r < face_mixing::RegionCount; ++r) {
-              ImGui::PushID(r);
-              ImGui::TableNextRow();
-              ImGui::TableNextColumn();
-              ImGui::TextUnformatted(face_mixing::Label(r));
-              ImGui::TableNextColumn();
-              ImGui::SetNextItemWidth(-1);
-              int mode = int(settings.driver[r]);
-              if (ImGui::Combo("##source", &mode, u8"角色专属映射\0固定表情映射\0关闭\0")) {
-                settings.driver[r] = static_cast<face_mixing::Driver>(mode);
-                MmdSaveFaceSettings();
-                MmdReport();
-              }
-              ImGui::TableNextColumn();
-              ImGui::SetNextItemWidth(-1);
-              float regionPercent = settings.gain[r] * 100;
-              if (ImGui::SliderFloat("##strength", &regionPercent, 0, 200, "%.0f%%"))
-                settings.gain[r] = regionPercent * .01f;
-              if (ImGui::IsItemDeactivatedAfterEdit())
-                MmdSaveFaceSettings();
-              ImGui::PopID();
-            }
-            ImGui::EndTable();
-          }
-          if (ImGui::SmallButton(u8"全部使用角色专属映射")) {
-            settings.driver.fill(face_mixing::Driver::Character);
-            MmdSaveFaceSettings();
-            MmdReport();
-          }
-          ImGui::TextWrapped(
-              u8"整体和部位强度可以在播放或暂停时调整；可在表情面板的“眼睛朝向”覆盖动作眼神。");
-        }
-        DrawMmdFaceBindings();
+        DrawMmdFaceSettings();
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem(u8"物理")) {
+        ImGui::BeginDisabled(m.loading || m.preview);
+        DrawMmdCloth();
+        ImGui::EndDisabled();
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem(u8"Blender")) {
+        DrawBlenderControls();
         ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem(u8"高级")) {
+        if(ImGui::CollapsingHeader(u8"播放快捷键"))DrawMmdHotkeyHints();
         ImGui::TextDisabled(u8"播放时自动适配；动作异常时再调整以下设置。");
         if (ImGui::CollapsingHeader(u8"源骨架与参考姿态")) {
           ImGui::BeginDisabled(m.loading || m.session.active);
           if (ImGui::Button(u8"选择 PMX 骨架参考"))
-            MmdBeginLoad(2);
+            runAction([&]() { MmdBeginLoad(2); });
           ImGui::SameLine();
           if (m.reference && ImGui::SmallButton(u8"使用内置骨架")) {
-            m.reference = false;
-            if (MmdApplyAdaptation(m.adaptation, m.sourcePreset)) {
-              m.referenceFile.clear();
-              m.scale = .08f;
-            } else
-              m.reference = true;
+            runAction([&]() {
+              m.reference = false;
+              if (MmdApplyAdaptation(m.adaptation, m.sourcePreset)) {
+                m.referenceFile.clear();
+                m.scale = .08f;
+              } else
+                m.reference = true;
+            });
           }
           if (!m.reference) {
             int sourcePreset = m.sourcePreset;
             if (ImGui::Combo(u8"动作原始姿态", &sourcePreset, u8"标准 MMD / A 姿\0提取动作 / T 姿\0")) {
-              MmdApplyAdaptation(m.adaptation, sourcePreset);
+              runAction([&]() { MmdApplyAdaptation(m.adaptation, sourcePreset); });
             }
             if (m.rig.name == "Extracted T-pose")
               ImGui::TextWrapped(u8"T 姿基准：手臂和手指平行展开，中心骨在原点。");
@@ -585,25 +794,7 @@ static void DrawMmdPanel() {
           if (m.reference)
             DrawMmdFile(m.referenceFile);
         }
-        if (ImGui::CollapsingHeader(u8"角色校准")) {
-          ImGui::TextWrapped("%s", m.calibrationStatus.c_str());
-          ImGui::BeginDisabled(m.session.active || m.loading);
-          bool thumbs=m.adaptation.characterThumbs;
-          if(ImGui::Checkbox(u8"按角色 PMX 校准拇指（含归零）",&thumbs)) {
-            auto next=m.adaptation;next.characterThumbs=thumbs;
-            if(MmdApplyAdaptation(next,m.sourcePreset))m.thumbStatus.clear();
-          }
-          ImGui::TextDisabled(u8"单人、多人共用；可随适配预设保存。关闭后恢复原生基准。");
-          if (ImGui::Button(u8"重新自动适配")) {
-            m.profileRevision = -1;
-            MmdPrepareProfile();
-          }
-          ImGui::SameLine();
-          if (ImGui::Button(u8"备用手动 T 姿"))
-            MmdBeginCalibration();
-          ImGui::EndDisabled();
-          if(!m.thumbStatus.empty())ImGui::TextWrapped("%s",m.thumbStatus.c_str());
-        }
+        if (ImGui::Button(u8"角色标定（主面板）"))g_openCharacterCalibration=true;
         DrawMmdAdaptationPanel();
         if (ImGui::CollapsingHeader(u8"诊断与导入报告")) {
           ImGui::TextDisabled(g_frameDiagnostics.gameDriven ? u8"动作更新：跟随游戏帧"
@@ -639,9 +830,6 @@ static void DrawMmdPanel() {
       ImGui::EndTabBar();
     }
     ImGui::EndChild();
-  } catch (const std::exception &e) {
-    MmdStop();
-    m.status = e.what();
   }
   ImGui::End();
 }

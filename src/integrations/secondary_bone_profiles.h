@@ -1,4 +1,5 @@
 #pragma once
+#include <string>
 // Bone names adapted from Sp1cHless/Arknights-Endfield-Plugin-Secondary-bodyphysics.
 // Commit 8f20b05f52627e9c49c6dc0e3e90679deba1d9b5, GPL-3.0.
 // Selection data only; the 3D inertial solver and Poser lifecycle are independent.
@@ -29,4 +30,16 @@ static constexpr const char *fallbackPairs[][2]={
   {"xiong_R_0_skin_jnt","xiong_L_0_skin_jnt"},{"breast_R_01","breast_L_01"},
   {"R_breast_01","L_breast_01"},{"xiong_R_0_skin","xiong_L_0_skin"}
 };
+template<class Lookup>
+inline bool ResolvePair(const std::string &model,Lookup find,int &right,int &left) {
+  auto pair=[&](const char *r,const char *l){
+    const int a=find(r),b=find(l);
+    if(a<0 || b<0 || a==b)return false;
+    right=a;left=b;return true;
+  };
+  for(const auto &p:profiles)if(model==p.model && pair(p.right,p.left))return true;
+  for(const auto &p:fallbackPairs)if(pair(p[0],p[1]))return true;
+  right=left=-1;
+  return false;
+}
 }

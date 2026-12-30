@@ -30,8 +30,11 @@ struct Generated {
   size_t meshReads=0,meshCacheHits=0,meshCacheBytes=0;uint64_t meshDecodeMs=0;
 };
 inline void ResolveGeneratedRenderers(Generated &result) {
+  // Keep each group's profile alive while conflict resolution removes candidates.
+  std::map<std::string,std::vector<std::shared_ptr<eiem_cloth_cache::Profile>>> sharedGroups;
+  for(const auto &p:result.profiles)if(const auto r=p->view.generatedLocal)if(r->SharedSkin())sharedGroups[r->sharedSkinGroup].push_back(p);
   std::set<const ClothBoneProfile*> conflictingPanels;
-  for(const auto &p:result.profiles)if(p->view.runtimeUnowned||(p->view.generatedLocal&&p->view.generatedLocal->NativeSkinRetained())) {
+  for(const auto &p:result.profiles)if(p->view.runtimeUnowned||(p->view.generatedLocal&&p->view.generatedLocal->NativeSkinRetained()&&!p->view.generatedLocal->SharedSupplier())) {
     bool shared=false;for(const auto &q:result.profiles)if(q!=p&&q->view.generatedLocal&&!q->view.generatedLocal->NativeSkinRetained())
       for(const auto &a:p->renderers)for(const auto &b:q->renderers)shared|=!strcmp(a.name,b.name)&&!strcmp(a.parent?a.parent:"",b.parent?b.parent:"");
     if(shared){conflictingPanels.insert(&p->view);result.reports.push_back({p->view.component,p->view.runtimeUnowned?"auto-unowned-renderer-reserved-by-private-skin":"auto-separated-panels-renderer-reserved-by-private-skin"});}
@@ -39,12 +42,22 @@ inline void ResolveGeneratedRenderers(Generated &result) {
   result.profiles.erase(std::remove_if(result.profiles.begin(),result.profiles.end(),[&](const auto &p){return conflictingPanels.count(&p->view)!=0;}),result.profiles.end());
   std::set<const ClothBoneProfile*> privateGraphRequired;
   for(const auto &p:result.profiles)if(p->view.generatedLocal&&p->view.generatedLocal->separatedPanels)privateGraphRequired.insert(&p->view);
-  std::map<std::pair<std::string,std::string>,int> users;
-  for(const auto &p:result.profiles)for(const auto &r:p->renderers)++users[{r.name,r.parent?r.parent:""}];
-  for(const auto &p:result.profiles)if(p->view.generatedLocal&&!p->view.generatedLocal->NativeSkinRetained()){bool shared=false;for(const auto &r:p->renderers)shared|=users[{r.name,r.parent?r.parent:""}]>1;
+  for(const auto &p:result.profiles)if(p->view.generatedLocal&&!p->view.generatedLocal->NativeSkinRetained()){bool shared=false;
+    for(const auto &q:result.profiles)if(q!=p)for(const auto &r:p->renderers)for(const auto &other:q->renderers)
+      if(!strcmp(r.name,other.name)&&!strcmp(r.parent?r.parent:"",other.parent?other.parent:"")){
+        const auto a=p->view.generatedLocal,b=q->view.generatedLocal;
+        shared|=!(a&&b&&a->SharedSkin()&&b->SharedSkin()&&!strcmp(a->sharedSkinGroup,b->sharedSkinGroup));}
     if(shared){p->view.generatedLocal=nullptr;result.reports.push_back({p->view.component,p->view.inputAnchorCount?
         "auto-fixed-apron-shared-renderer-original-unchanged":"auto-density-shared-renderer-retains-original-skin-connections-only"});}}
   result.profiles.erase(std::remove_if(result.profiles.begin(),result.profiles.end(),[&](const auto &p){return (p->view.inputAnchorCount||privateGraphRequired.count(&p->view))&&!p->view.generatedLocal;}),result.profiles.end());
+  std::set<const ClothBoneProfile*> incompleteShared;
+  for(const auto &group:sharedGroups){bool complete=group.second.size()==3;int publishers=0,suppliers=0;
+    for(const auto &owner:group.second){const auto *member=&owner->view;const bool present=std::any_of(result.profiles.begin(),result.profiles.end(),[&](const auto &p){return &p->view==member;});
+      const auto r=member->generatedLocal;complete&=present&&r&&r->SharedSkin()&&group.first==r->sharedSkinGroup;
+      if(!r||!r->SharedSkin())continue;if(r->SharedSupplier())++suppliers;else if(!r->sharedSkinSupplier&&!strcmp(member->component,r->sharedPublisher)&&member->dependencyCount==2&&r->meshCount>0)++publishers;else complete=false;}
+    if(!complete||publishers!=1||suppliers!=2)for(const auto &owner:group.second){const auto *member=&owner->view;incompleteShared.insert(member);result.reports.push_back({member->component,"shared-skin-incomplete-group-original-retained"});}
+  }
+  result.profiles.erase(std::remove_if(result.profiles.begin(),result.profiles.end(),[&](const auto &p){return incompleteShared.count(&p->view)!=0;}),result.profiles.end());
   std::set<const ClothBoneProfile*> orphanRibbons;
   for(const auto &p:result.profiles)if(p->view.ribbonSource) {
     int consumers=0;for(const auto &q:result.profiles)if(const auto r=q->view.generatedLocal)
@@ -62,13 +75,16 @@ inline void ResolveGeneratedRenderers(Generated &result) {
   result.profiles.erase(std::remove_if(result.profiles.begin(),result.profiles.end(),[&](const auto &p){return orphanLayers.count(&p->view)!=0;}),result.profiles.end());
   result.dense.erase(std::remove_if(result.dense.begin(),result.dense.end(),[&](const auto &d){return std::none_of(result.profiles.begin(),result.profiles.end(),[&](const auto &p){return p->view.generatedLocal==&d->view;});}),result.dense.end());
   for(const auto &p:result.profiles)result.reports.push_back({p->view.component,p->view.generatedLocal?
-      (p->view.generatedLocal->sourceCoatTorso?"source-coat-chest-waist-contact-original-skin-native-BBC-pending":p->view.generatedLocal->NativeBodyOnly()?"source-Line-Point-fitted-thigh-contact-original-skin-native-BBC-pending":p->view.generatedLocal->CoatWaistSkinOnly()?"source-coat-waist-trunk-field-private-skin-native-BBC-pending":p->view.generatedLocal->sourceShortSkin?"source-fixed-short-skirt-native-skin-release-pending":p->view.generatedLocal->NativePanelsOnly()?"runtime-separated-native-panels-original-skin-retained-native-BBC-pending":p->view.generatedLocal->NativeRibbonWidth()?"runtime-native-ribbon-width-skin-native-BBC-pending":p->view.generatedLocal->ribbonSurface?"source-fitted-ribbon-width-sheet-native-contact-pending":p->view.generatedLocal->sourceApronFit?"content-fitted-fixed-apron-native-BBC-and-visual-validation-pending":p->view.generatedLocal->sourcePanelFit?"content-fitted-waist-panels-native-BBC-and-visual-validation-pending":p->view.generatedLocal->partialSurface?"runtime-isolated-source-regions-bones-and-private-skin-generated-native-BBC-pending":
+      (p->view.generatedLocal->sourceForkCoat?"source-coat-hanging-graph-native-colliders-original-skin-native-BBC-pending":p->view.generatedLocal->NativeBodyOnly()?"source-Line-Point-fitted-thigh-contact-original-skin-native-BBC-pending":p->view.generatedLocal->CoatWaistSkinOnly()?"source-coat-waist-trunk-field-private-skin-native-BBC-pending":p->view.generatedLocal->sourceShortSkin?"source-fixed-short-skirt-native-skin-release-pending":p->view.generatedLocal->NativePanelsOnly()?"runtime-separated-native-panels-original-skin-retained-native-BBC-pending":p->view.generatedLocal->NativeRibbonWidth()?"runtime-native-ribbon-width-skin-native-BBC-pending":p->view.generatedLocal->ribbonSurface?"source-fitted-ribbon-width-sheet-native-contact-pending":p->view.generatedLocal->sourceApronFit?"content-fitted-fixed-apron-native-BBC-and-visual-validation-pending":p->view.generatedLocal->sourcePanelFit?"content-fitted-waist-panels-native-BBC-and-visual-validation-pending":p->view.generatedLocal->partialSurface?"runtime-isolated-source-regions-bones-and-private-skin-generated-native-BBC-pending":
       "runtime-simple-surface-bones-and-private-skin-generated-native-BBC-pending"):
       p->view.runtimeUnowned?"runtime-unowned-sheet-new-native-BBC-required-original-skin-retained":
       "runtime-original-bone-connections-generated-density-and-body-coverage-unchanged"});
 }
 inline BoneKey Key(Scene &s,int64_t id){return {s.Name(id),s.Name(s.Parent(id))};}
 inline std::vector<int64_t> Refs(const Value &v){std::vector<int64_t> out;for(const auto &p:v.List()){const auto id=p.LocalRef();Need(id!=0,"asset-null-list-reference");out.push_back(id);}return out;}
+// Unity serializes unassigned optional collider slots as null references.
+// Keep required bone/root lists strict, and preserve the order of real colliders.
+inline std::vector<int64_t> ColliderRefs(const Value &v){std::vector<int64_t> out;for(const auto &p:v.List()){const auto id=p.LocalRef();if(id)out.push_back(id);}return out;}
 inline bool RootMatch(Scene &s,int64_t id,const LiveCloth &c){const auto &v=s.file.Get(id);if(s.Name(id)!=c.name||!v.At("serializeData").Has("rootBones"))return false;const auto roots=Refs(v.At("serializeData").At("rootBones"));if(roots.size()!=c.roots.size())return false;for(size_t k=0;k<roots.size();++k)if(!(Key(s,roots[k])==c.roots[k]))return false;return true;}
 inline bool RendererMatch(Scene &s,const MeshView &m,const LiveRenderer &r){if(m.name!=r.name||m.parent!=r.parent||m.mesh!=r.mesh||m.root!=r.root||m.vertices!=r.vertices||m.submeshes!=r.submeshes||m.bones.size()!=r.bones.size())return false;
   for(size_t n=0;n<m.bones.size();++n){if(!(Key(s,m.bones[n])==r.bones[n].bone))return false;if(!r.offlineBinding)for(int k=0;k<16;++k)if(!std::isfinite(r.bones[n].bind[k])||std::abs(m.binds[n][k]-r.bones[n].bind[k])>.0001)return false;}return true;}
@@ -87,6 +103,7 @@ inline bool MatchSourceRenderers(Package &package,Scene &scene,const Query &capt
   for(const auto &o:scene.file.objects)if(scene.file.Class(o.first)==137){const auto &r=scene.file.Get(o.first);bool related=false;
     for(auto id:Refs(r.At("m_Bones")))related|=referenced.count(id)!=0;if(!related)continue;
     const auto mesh=DescribeMesh(package,scene,o.first);size_t matches=0;
+    if(captured.reservedRenderers.count({mesh.name,mesh.parent})||captured.reservedRenderers.count({mesh.name,""}))continue;
     for(const auto &live:query.renderers)matches+=RendererMatch(scene,mesh,live);
     if(matches!=1)return reject("auto-source-required-renderer-matches-"+std::to_string(matches)+":"+mesh.name);}
   for(const auto &live:query.renderers){size_t matches=0;
@@ -99,7 +116,7 @@ inline bool Above(Scene &s,int64_t descendant,int64_t ancestor){for(int steps=0;
 inline std::string RelevantSource(Package &package,Scene &s,const std::vector<int64_t> &cloths){std::map<std::string,std::string> parts;std::set<int64_t> transforms,clothBones;
   auto hashValue=[&](SerializedFile &f,int64_t id,const Value &v){const auto &o=f.objects.at(id);Need(v.start<=o.size&&v.length<=o.size-v.start,"auto-evidence-byte-range");return Digest(Bytes(f.bytes.begin()+o.offset+v.start,f.bytes.begin()+o.offset+v.start+v.length));};
   for(auto id:cloths){const auto &v=s.file.Get(id);const auto name=s.Name(id);Need(parts.emplace("bbc-data:"+name,hashValue(s.file,id,v.At("serializeData"))).second,"auto-evidence-duplicate-component");parts["bbc-selection:"+name]=hashValue(s.file,id,v.At("serializeData2"));auto branch=s.Branch(Refs(v.At("serializeData").At("rootBones")));clothBones.insert(branch.begin(),branch.end());transforms.insert(branch.begin(),branch.end());
-    for(auto c:Refs(v.At("serializeData").At("colliderCollisionConstraint").At("colliderList"))){const auto &collider=s.file.Get(c);const auto t=s.TransformId(c);transforms.insert(t);parts["collider:"+s.Name(t)+":"+s.Name(s.Parent(t))]=hashValue(s.file,c,collider);}}
+    for(auto c:ColliderRefs(v.At("serializeData").At("colliderCollisionConstraint").At("colliderList"))){const auto &collider=s.file.Get(c);const auto t=s.TransformId(c);transforms.insert(t);parts["collider:"+s.Name(t)+":"+s.Name(s.Parent(t))]=hashValue(s.file,c,collider);}}
   for(const auto &o:s.file.objects)if(s.file.Class(o.first)==114&&std::find(cloths.begin(),cloths.end(),o.first)==cloths.end()){
     const auto &v=s.file.Get(o.first),&sd=v.At("serializeData");if(!sd.Has("rootBones"))continue;bool related=false;
     for(auto b:s.Branch(Refs(sd.At("rootBones"))))related|=clothBones.count(b)!=0;if(!related)continue;
@@ -145,7 +162,7 @@ inline LegReachPlan SourceLegReach(Scene &s,const Query &q,const Value &sd,const
   auto result=PlanLegReach(garment,origin,up,legs);std::array<std::vector<eiem_collision::Capsule>,4> shapes;
   std::vector<eiem_collision::Capsule> torsoShapes;
   const auto hips=FindBodyKey(s,q.hips),torsoTop=FindBodyKey(s,q.upperChest.name.empty()?q.spine:q.upperChest);
-  for(auto ref:Refs(sd.At("colliderCollisionConstraint").At("colliderList"))){const auto t=s.TransformId(ref);const auto &c=s.file.Get(ref);int region=-1;
+  for(auto ref:ColliderRefs(sd.At("colliderCollisionConstraint").At("colliderList"))){const auto t=s.TransformId(ref);const auto &c=s.file.Get(ref);int region=-1;
     for(int side=0;side<2;++side)if(Above(s,t,ids[side])&&!Above(s,t,ids[side+4]))region=side+(Above(s,t,ids[side+2])?2:0);
     const bool torso=Above(s,torsoTop,t)&&Above(s,t,hips);
     if(region<0&&!torso)continue;if(region>=0)result.listed|=1u<<region;
@@ -211,6 +228,8 @@ inline void RadialSourceSheet(const std::vector<MeshView> &meshes,const std::vec
 inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &package,Scene &s,int64_t id,const Query &query,SurfaceInput *surface=nullptr){
   const auto &object=s.file.Get(id),&sd=object.At("serializeData"),&sd2=object.At("serializeData2");
   const bool bodyOnly=SourceBodyContact(s.file.sha.c_str(),s.Name(id).c_str());
+  const bool sweetpieCoat=s.file.sha==SweetpiePrefab&&
+      (s.Name(id)=="MC_sweetpie_jacket_L"||s.Name(id)=="MC_sweetpie_jacket_R");
   Need(sd.At("clothType").Int()==1,"auto-not-bonecloth");Need(sd.At("connectionMode").Int()==0,"auto-original-already-connected");
   Need(sd.At("colliderCollisionConstraint").At("mode").Int()==1,"auto-existing-collision-policy");
   if(sd.Has("preBuildData"))Need(sd.At("preBuildData").At("enabled").Int()==0,"auto-prebuild-requires-authored-lifecycle");
@@ -236,7 +255,7 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
       const auto tip=s.children[fixed][0];Need(attrs[tip]==2&&s.children[tip].empty(),"short-source-tip-contract");}}
   auto passive=PassiveSourceLeaves(s,ids,attrs);passive.insert(ownership.foreign.begin(),ownership.foreign.end());
   for(auto b:ownership.foreign)attrs[b]=0;
-  const bool inactiveCoat=s.file.sha==InactiveCoatPrefab&&s.Name(id)=="MC_Lifeng_Coat";
+  const bool inactiveCoat=SourceInactiveCoatIdentity(s.file.sha.c_str())&&s.Name(id)=="MC_Lifeng_Coat";
   if(inactiveCoat) {
     Need(roots.size()==6&&ids.size()==24&&passive.empty()&&ownership.proofs.empty()&&
         branch.ignored.empty()&&branch.excluded.empty()&&!prebuildId.empty(),"inactive-coat-original-closure");
@@ -248,17 +267,26 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
     const auto candidateOwnership=SharedSelection(s,id,ids,attrs);
     Need(candidateOwnership.proofs.empty()&&candidateOwnership.foreign.empty(),"inactive-coat-output-already-owned");
   }
-  auto tree=SourceFixedTree(s,roots,ids,columns,attrs,passive,up,hipWidth);
+  const bool minghe=SourceMingheCoat(s.file.sha.c_str(),s.Name(id).c_str());
+  if(minghe) {
+    int fixed=0,moving=0;for(auto b:ids)if(!passive.count(b)){fixed+=attrs.at(b)==1;moving+=attrs.at(b)==2;}
+    Need(roots.size()==6&&ids.size()==60&&passive.size()==6&&fixed==16&&moving==38&&
+        ownership.proofs.empty()&&ownership.foreign.empty()&&branch.ignored.size()==13&&prebuildId.empty(),"minghe-coat-source-contract");
+  }
+  auto tree=SourceFixedTree(s,roots,ids,columns,attrs,passive,up,hipWidth,minghe);
   tree.irregular|=inactiveCoat;
   auto &chains=tree.chains;auto &rows=tree.rows;const size_t depth=tree.depth;const bool irregular=tree.irregular;
   bool upperCoat=false;
   for(size_t c=0;c<roots.size();++c){const auto p=Transform(s.World(roots[c]),{0,0,0});const double height=Dot(Sub(p,hp),up);
-    if(height<waistTop)continue;double movingLow=1e100;for(auto b:ids)if(columns.at(b)==int(c)&&attrs.at(b)==2&&!passive.count(b))
+    // Sweetpie's two short jacket panels hang from Spine2 and end at the hips.
+    // Their descending chains are already checked; they are not long coats
+    // that must reach below the pelvis and cover both thighs independently.
+    if(height<waistTop||sweetpieCoat)continue;double movingLow=1e100;for(auto b:ids)if(columns.at(b)==int(c)&&attrs.at(b)==2&&!passive.count(b))
       movingLow=(std::min)(movingLow,Dot(Sub(Transform(s.World(b),{0,0,0}),hp),up));
     Need(UpperCoatAttachment(height,Distance(p,hp),waistTop,hipWidth,movingLow),"auto-high-attachment-not-descending-coat");upperCoat=true;}
   std::set<int64_t> movable;for(auto bone:ids)if((attrs[bone]==2||(shortSkin&&attrs[bone]==1))&&!passive.count(bone))movable.insert(bone);
   std::vector<MeshView> meshes;std::set<std::pair<int,int>> pairs;std::string densityIssue;
-  auto densityCheck=[&](bool ok,const char *reason){if(ok||bodyOnly)return;if(!surface)throw std::runtime_error(reason);if(densityIssue.empty())densityIssue=reason;};
+  auto densityCheck=[&](bool ok,const char *reason){if(ok||bodyOnly||sweetpieCoat)return;if(!surface)throw std::runtime_error(reason);if(densityIssue.empty())densityIssue=reason;};
   for(const auto &o:s.file.objects)if(s.file.Class(o.first)==137){const auto &r=s.file.Get(o.first);const auto boneIds=Refs(r.At("m_Bones"));bool uses=false;for(auto b:boneIds)uses|=movable.count(b)!=0;if(!uses)continue;
     auto mesh=ReadMesh(package,s,o.first);Need(!query.reservedRenderers.count({mesh.name,mesh.parent})&&!query.reservedRenderers.count({mesh.name,""}),"auto-renderer-reserved-by-authored-contact-group");size_t matches=0;for(const auto &live:query.renderers)matches+=RendererMatch(s,mesh,live);Need(matches==1,"auto-renderer-live-binding-mismatch-or-ambiguous");
     std::vector<std::set<int>> vertexRoots(mesh.world.size());std::vector<bool> pure(mesh.world.size(),true),moving(mesh.world.size());
@@ -314,10 +342,11 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
   const auto panelKey=Digest(Bytes(panelIdentity.begin(),panelIdentity.end()));ClothBoneProfile panelSource{};
   panelSource.runtimeGenerated=true;panelSource.signature=panelKey.c_str();panelSource.prefabSha=s.file.sha.c_str();
   const bool fittedPanels=surface&&SourcePanelFit(panelSource);bool singleSheet=!fittedPanels;
-  if(bodyOnly)singleSheet=false;
+  if(bodyOnly||sweetpieCoat)singleSheet=false;
+  if(sweetpieCoat&&surface)surface->sheetIssue="auto-short-jacket-native-connections-original-skin-retained";
   if(fittedPanels)surface->sheetIssue="content-fitted-folded-source-not-generic-single-sheet";
   if(tree.forks||inactiveCoat){singleSheet=false;if(surface)surface->sheetIssue=inactiveCoat?"auto-inactive-coat-branches-completed-original-skin-retained":"auto-fixed-fork-native-connections-original-skin-retained";}
-  if(!bodyOnly&&!tree.forks&&!inactiveCoat&&!fittedPanels&&groups.empty()&&!shortSkin)try {
+  if(!bodyOnly&&!sweetpieCoat&&!tree.forks&&!inactiveCoat&&!fittedPanels&&groups.empty()&&!shortSkin)try {
   const auto lod=SourceLodSheets(package,s,meshes);std::map<int,SheetSamples> sheets;
   for(size_t meshIndex=0;meshIndex<meshes.size();++meshIndex){const auto &m=meshes[meshIndex];std::vector<std::array<double,2>> uv(m.world.size());std::vector<bool> pure(m.world.size(),true),moving(m.world.size());std::vector<std::array<int,3>> faces;
     for(size_t n=0;n<m.world.size();++n){std::vector<std::pair<int,double>> labels;for(size_t k=0;k<m.weights[n].size();++k)if(m.weights[n][k]>0){const auto b=m.bones[size_t(m.indices[n][k])];if(!columns.count(b)||!attrs[b]){pure[n]=false;continue;}const double w=m.weights[n][k];labels.push_back({orderedColumn[columns[b]],w});uv[n][1]+=w*rows[b]/double(depth-1);moving[n]=moving[n]||attrs[b]==2;}
@@ -335,7 +364,7 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
   if(!groups.empty()||shortSkin){singleSheet=false;densityIssue.clear();}
   auto out=std::make_shared<eiem_cloth_cache::Profile>();auto text=[&](const std::string &v){Need(!v.empty()&&v.size()<128,"auto-profile-name-budget");out->strings.push_back(v);return out->strings.back().c_str();};auto &p=out->view;p.component=text(s.Name(id));p.prefabSha=text(s.file.sha);p.depth=int(depth);p.loop=loop;p.runtimeFixedForks=tree.forks;
   p.legRequiredMask=leg.required;p.legListedMask=leg.listed;
-  p.runtimeForkCoat=upperCoat&&tree.forks&&!loop;
+  p.runtimeForkCoat=(upperCoat||minghe)&&tree.forks&&!loop;
   if(p.runtimeForkCoat&&surface)surface->legReport+=" contact=Point faceBending=inactive-source-line";
   if(upperCoat&&surface)surface->legReport+=" attachment=upper-torso-descending-coat";
   if(!prebuildId.empty())p.prebuildId=text(prebuildId);
@@ -371,14 +400,26 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
   for(auto b:branch.excluded)out->excludedBranches.push_back({text(s.Name(b)),text(s.Name(s.Parent(b)))});
   for(const auto &m:meshes){std::vector<ClothBoneBinding> binding;for(size_t n=0;n<m.bones.size();++n){const auto bone=m.bones[n];ClothBoneBinding b{text(s.Name(bone)),text(s.Name(s.Parent(bone))),indices.count(bone)?indices[bone]:-1,{}};for(int j=0;j<16;++j)b.bind[j]=float(m.binds[n][j]);binding.push_back(b);}out->bindings.push_back(std::move(binding));out->renderers.push_back({text(m.name),text(m.mesh),text(m.root),int(m.world.size()),m.submeshes,nullptr,0,text(m.parent)});}
   std::set<int64_t> retainedProducers;
-  for(auto collider:Refs(sd.At("colliderCollisionConstraint").At("colliderList"))){const auto t=s.TransformId(collider);int64_t producer=0;
+  for(auto collider:ColliderRefs(sd.At("colliderCollisionConstraint").At("colliderList"))){const auto t=s.TransformId(collider);int64_t producer=0;
     for(const auto &o:s.file.objects)if(s.file.Class(o.first)==114){const auto &other=s.file.Get(o.first).At("serializeData");if(!other.Has("rootBones"))continue;const auto foreign=s.Branch(Refs(other.At("rootBones")));bool follows=false;
       for(auto b:foreign)follows|=Above(s,t,b);if(!follows)continue;
       Need(o.first!=id&&!producer,"auto-collider-producer-overlap");producer=o.first;
       for(auto b:foreign)Need(!columns.count(b),"auto-collider-producer-shared-output");
       for(auto b:Refs(other.At("rootBones")))for(auto own:roots)Need(!Above(s,b,own),"auto-collider-producer-follows-consumer");
       for(const auto &live:query.cloths)Need(!RootMatch(s,o.first,live),"auto-collider-producer-needs-ordered-batch");
-      for(auto c:Refs(other.At("colliderCollisionConstraint").At("colliderList")))for(auto own:roots)Need(!Above(s,s.TransformId(c),own),"auto-collider-producer-feedback");
+      const auto producerContacts=ColliderRefs(other.At("colliderCollisionConstraint").At("colliderList"));
+      for(auto c:producerContacts)for(auto own:roots)if(Above(s,s.TransformId(c),own)) {
+        // Minghe's two reciprocal contacts remain parent-following unskinned
+        // helpers; neither the tail team nor its colliders are replaced.
+        const auto t=s.TransformId(c);const auto name=s.Name(t);
+        const bool mingheReturn=minghe&&s.Name(o.first)=="MC_minghe_Tail"&&producerContacts.size()==2&&
+            (name=="cloth_L_coat_d_05_jnt_collder"||name=="cloth_R_coat_d_05_jnt_collder");
+        // Sweetpie's original tail touches the skinned c04 coat bones. This
+        // path retains those bones, their skin and collider objects unchanged.
+        const bool sweetpieReturn=sweetpieCoat&&s.Name(o.first)=="MC_sweetpie_Tail"&&producerContacts.size()==7&&
+            (name=="cloth_L_jacket_c_04_jnt"||name=="cloth_R_jacket_c_04_jnt");
+        Need((passive.count(t)&&mingheReturn)||sweetpieReturn,"auto-collider-producer-feedback");
+      }
     }
     if(producer)retainedProducers.insert(producer);out->colliders.push_back({text(s.Name(collider)),text(s.Name(s.Parent(t))),s.animatorRoot&&s.Parent(t)==s.animatorRoot});
   }
@@ -390,9 +431,21 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
     auto proposed=attrs;for(int n=0;n<p.boneCount;++n){auto bone=p.bones[n];SourceUpperCoatSelection(p,n,bone);proposed[ids[n]]=bone.attribute;}
     const auto peers=SharedSelection(s,id,ids,proposed);
     Need(peers.proofs.empty()&&peers.foreign.empty(),"auto-upper-coat-input-owned-by-peer");
-    if(surface)surface->legReport+=" releasedWaistFixed=9 promotedUpperAttachments=7 upperOriginsRetained=4 sourceSkin=retained contact=Point";
-    const auto revised=std::string(p.signature)+"\nupper-coat-higher-attachments-free-waist-v2";
+    if(surface)surface->legReport+=" releasedWaistFixed=9 promotedUpperInputs=11 shoulderRootsRetained=7 sourceSkin=retained contact=Point";
+    const auto revised=std::string(p.signature)+"\nupper-coat-shoulder-attachments-free-upper-v3";
     p.signature=text(Digest(Bytes(revised.begin(),revised.end())));
+  }
+  if(minghe) {
+    auto proposed=attrs;
+    for(int n=0;n<p.boneCount;++n){const auto &b=p.bones[n];
+      const int attribute=b.attribute==1&&b.parent>=0?2:b.attribute;
+      out->candidateAttributes.push_back(attribute);proposed[ids[n]]=attribute;}
+    out->Link();Need(SourceMingheCoatSelection(p),"minghe-coat-interior-fixed-contract");
+    const auto peers=SharedSelection(s,id,ids,proposed);
+    Need(peers.proofs.empty()&&peers.foreign.empty(),"minghe-coat-input-owned-by-peer");
+    const auto revised=std::string(p.signature)+"\nminghe-six-upper-mounts-ten-free-interior-v1";
+    p.signature=text(Digest(Bytes(revised.begin(),revised.end())));
+    if(surface)surface->legReport+=" releasedInteriorFixed=10 upperMountsRetained=6 sourceSkin=retained";
   }
   if(bodyOnly){p.runtimeBodyOnly=true;out->faces.resize(1);out->lines.resize(1);out->graphs.resize(1);
     for(size_t n=0;n<out->bones.size();++n){const auto &b=out->bones[n];if(b.attribute&&b.parent>=0&&out->bones[b.parent].attribute)out->lines[0].push_back({b.parent,int(n)});}out->Link();}
@@ -407,9 +460,11 @@ inline std::shared_ptr<eiem_cloth_cache::Profile> GenerateConnections(Package &p
 #include "cloth_asset_ribbon.h"
 #include "cloth_asset_native_layers.h"
 #include "cloth_asset_coat_calves.h"
-#include "cloth_asset_coat_torso.h"
+#include "cloth_asset_coat_graph.h"
 #include "cloth_asset_body_contact.h"
 #include "cloth_asset_unowned.h"
+#include "cloth_asset_jsspsi.h"
+#include "cloth_asset_shared_skin.h"
 namespace eiem_cloth_asset {
 inline Generated Generate(const Vfs &vfs,const Manifest &manifest,const Query &captured){Need(!captured.renderers.empty(),"auto-owner-input-empty");
   for(const auto &r:captured.renderers)Need(!r.offlineBinding||!captured.modelPath.empty(),"offline-binding-requires-exact-model-path");
@@ -440,7 +495,16 @@ inline Generated Generate(const Vfs &vfs,const Manifest &manifest,const Query &c
       SelectBodyScope(scene,query);
       if(scene.bodyRoot){int count=0;for(const auto &t:scene.goTransform)count+=Key(scene,t.second)==query.hips;
         result.reports.push_back({"body-reference","auto-Animator-relative-path-confirmed hipsCandidates="+std::to_string(count)+" selectedSkeletons=1"});}
-      for(size_t k=0;k<cloths.size();++k){CheckCancel(vfs.cancel);try{
+      if(JsspsiGroupSource(scene))try{auto parts=GenerateJsspsiGroup(package,scene,query);
+        for(auto &part:parts){result.profiles.push_back(part.profile);result.dense.push_back(part.recipe);}
+        result.reports.push_back({"MC_jsspsi_Skirt","shared-skin-independent-sleeves particlesPerSleeve=30 material=pmx-joint-approximation extraSleeveSkirtContacts=0 nativeAndVisual=pending"});}
+      catch(const std::exception &e){CheckCancel(vfs.cancel);result.reports.push_back({"MC_jsspsi_Skirt",std::string("shared-skin-original-retained:")+e.what()});}
+      for(size_t k=0;k<cloths.size();++k){CheckCancel(vfs.cancel);
+        if(file->sha==SweetpiePrefab&&scene.Name(cloths[k]).find("MC_sweetpie_Sleeve_")==0){
+          // Already separate outer/inner forearm chains with jacket contacts.
+          // Do not replace their shared mesh independently of the two coats.
+          result.reports.push_back({query.cloths[k].name,"original-independent-sleeves-retained nativeSkin=1 nativeJacketContacts=1"});continue;}
+        if(JsspsiGroupSource(scene)&&(JsspsiSleeveName(scene.Name(cloths[k]).c_str())||scene.Name(cloths[k])=="MC_jsspsi_Skirt"))continue;try{
           if(RibbonSource(scene,cloths[k])){std::shared_ptr<DenseRecipe> dense;auto p=GenerateRibbon(package,scene,cloths[k],query,dense);result.profiles.push_back(p);result.dense.push_back(dense);continue;}
           SurfaceInput surface;auto p=ApronSource(scene,cloths[k])?GenerateApron(package,scene,cloths[k],query,surface):GenerateConnections(package,scene,cloths[k],query,&surface);
           if(!surface.legReport.empty())result.reports.push_back({query.cloths[k].name,surface.legReport});
@@ -459,10 +523,10 @@ inline Generated Generate(const Vfs &vfs,const Manifest &manifest,const Query &c
             const auto r=p->view.generatedLocal;
             Need(r&&r->NativePanelsOnly()&&!r->bodyCoverage&&!r->bodySphereCount&&!r->meshCount,
                 "auto-original-coverage-coat-requires-native-panels-and-original-skin");
-            for(auto &d:result.dense)if(&d->view==r) {ConfigureCoatCalves(package,scene,query,p->view,*d);ConfigureCoatTorso(scene,query,p->view,*d);}
-            Need(r->CoatCalfCoverage()&&r->CoatTorsoCoverage(),"auto-coat-body-coverage-missing");
+            for(auto &d:result.dense)if(&d->view==r) {ConfigureCoatLegs(package,scene,query,p->view,*d);}
+            Need(r->CoatLegCoverage(),"auto-coat-calf-coverage-missing");
           }
-          if(SourceForkCoatFront(p->view)) {auto dense=GenerateForkCoatBody(package,scene,cloths[k],query,*p);
+          if(SourceForkCoatFront(p->view)) {auto dense=GenerateForkCoatGraph(scene,cloths[k],*p);
             p->view.generatedLocal=&dense->view;result.dense.push_back(std::move(dense));}
           if(p->view.generatedLocal)for(const auto &d:result.dense)if(&d->view==p->view.generatedLocal&&!d->densityReport.empty())result.reports.push_back({query.cloths[k].name,d->densityReport});
           if(!surface.densityIssue.empty())result.reports.push_back({query.cloths[k].name,surface.densityIssue});
@@ -472,7 +536,7 @@ inline Generated Generate(const Vfs &vfs,const Manifest &manifest,const Query &c
       try{GenerateUnowned(package,scene,query,result);}catch(const std::exception &e){CheckCancel(vfs.cancel);result.reports.push_back({"unowned-waist-discovery",e.what()});}
       result.meshReads+=scene.meshReads;result.meshCacheHits+=scene.meshCacheHits;result.meshCacheBytes+=scene.meshCacheBytes;result.meshDecodeMs+=scene.meshDecodeMs;
       result.sources=package.sources;result.sources[manifest.sourceName]=manifest.sourceHash;
-      std::string key="runtime-effective-graph-v3-dense-regions-v2-selection-v2-ownership-v1-waist-v2-bind-domain-v1-panel-fit-v3-long-skin-envelope-calf-surface-v5-ribbon-width-v1-separated-panels-lines-v2-short-native-v1-layer-calf-short-sides-v2-fixed-apron-v1-bundle-v2-cell-aspect-v1-leg-coverage-native-lines-v1-isolated-strip-width-v1-fixed-fork-coat-v7-waist-field-prebuild-closure-v2-body-contact-v1-unowned-waist-v1-Animator-body-scope-v1-separated-panels-six-v1-collider-Animator-parent-v1-separated-coat-inputs-point-flexible-v1\n"+manifest.sourceHash;for(const auto &p:package.sources)key+="\n"+p.first+"="+p.second;key+="\nendminm-upper-coat-source-skin-interior-release-point-v7-endmin-torso-chest-waist-v1-upper-hangers-free-lower-v2-pelvis-overlap-v1";result.key=Digest(Bytes(key.begin(),key.end()));
+      std::string key="runtime-effective-graph-v3-dense-regions-v2-selection-v2-ownership-v1-waist-v2-bind-domain-v1-panel-fit-v3-long-skin-envelope-calf-surface-v5-ribbon-width-belt-follow-v2-separated-panels-lines-v2-short-native-v1-layer-calf-short-sides-v2-fixed-apron-v1-bundle-v2-cell-aspect-v1-leg-coverage-native-lines-v1-isolated-strip-width-v1-fixed-fork-coat-v7-waist-field-prebuild-closure-v2-body-contact-v1-unowned-waist-v1-Animator-body-scope-v1-separated-panels-six-v1-collider-Animator-parent-v1-separated-coat-inputs-point-flexible-v1\n"+manifest.sourceHash;for(const auto &p:package.sources)key+="\n"+p.first+"="+p.second;key+="\nendmin-upper-hangers-free-upper-v3-native-torso-colliders-symmetric-thighs-calves-v2-male-legs-only-no-pelvis-v3-thigh-equal-ends-v1";result.key=Digest(Bytes(key.begin(),key.end()));
     }
   }Need(matched,bindingIssue.empty()?"auto-source-full-binding-not-confirmed":bindingIssue.c_str());
   ResolveGeneratedRenderers(result);

@@ -13,16 +13,18 @@
 #include "game/skeleton.h"
 #include "math/pose_file.h"
 
+#include "game/actor_registry.h"
 #include <map>
 #include <string>
 
 struct CharFreezeState {
   bool frozen = false;
+  bool accessoriesFrozen = false;
+  bool animatorEnabled = true;
   PoseDoc pose;
 };
 
-static std::map<std::string, CharFreezeState> g_charStates;
-static std::string g_curCharKey; // 当前角色 key（切走时用它存表）
+inline std::map<std::string, CharFreezeState> g_charStates;
 
 // 角色标识：取 Animator 所在物体名，去掉 "(Clone)#NN" 这类实例后缀
 // （实例编号每次生成都变，不能作为身份；模型名在同一角色间稳定）
@@ -52,17 +54,22 @@ static std::string CurrentCharModelKey() {
   return s;
 }
 
-// 角色实例级 key：模型名 + Animator 指针。
-// 只用模型名会在"同屏两个同名角色"时串味（两个实例共用一份冻结状态/姿势），
-// 加上实例指针就能把它们分开。状态表只在内存里，不落盘，所以不担心跨版本兼容。
+// Instance identity uses retained wrappers and a monotonically increasing generation.
+inline poser::ActorRegistry g_actorRegistry({
+  [](void *actor)->uint32_t {
+    return il2cpp_gchandle_new&&il2cpp_gchandle_get_target&&il2cpp_gchandle_free?
+      il2cpp_gchandle_new(actor,false):0;
+  },
+  [](uint32_t handle)->void* {return il2cpp_gchandle_get_target?il2cpp_gchandle_get_target(handle):nullptr;},
+  [](void *actor) {return UnityObjAlive(actor);},
+  [](uint32_t handle) {if(il2cpp_gchandle_free)il2cpp_gchandle_free(handle);}
+});
+static void PruneCharStates() {
+  g_actorRegistry.prune([](const std::string &key) {g_charStates.erase(key);});
+}
 static std::string CurrentCharKey() {
-  std::string k = CurrentCharModelKey();
-  if (g_charAnimator) {
-    char b[32] = {};
-    snprintf(b, sizeof(b), "@%p", g_charAnimator);
-    k += b;
-  }
-  return k;
+  PruneCharStates();
+  return g_actorRegistry.key(g_charAnimator,CurrentCharModelKey());
 }
 
 // 把内存里的快照打包成 PoseDoc（不访问游戏对象，安全用于换角色时）
@@ -93,20 +100,20 @@ static PoseDoc BuildLivePoseDoc(const char *name) {
 
 // 角色切换：先保存"旧角色"的状态（必须在重建骨骼列表之前调用）
 static void SaveCharStateOnSwitch() {
+  // Selection and delayed rig capture can both request the same handoff.
+  // Once its cache is consumed, there is no outgoing pose left to save.
+  if (s_humanBoneCount <= 0) return;
   // 存"正在离开的那个角色"：优先用上次恢复时记下的实例 key（那时 g_charAnimator 还是它），
   // 没记过就用当前指针现算（切换是我们主动发起时仍指向旧角色）。
   std::string key = !g_curCharKey.empty() ? g_curCharKey : CurrentCharKey();
   Log("[CHAR] switch-save: key='%s' frozen=%d states=%d", key.c_str(),
       (int)g_frozen, (int)g_charStates.size());
-  if (key.empty())
-    return;
-  if (!g_frozen) {
-    g_charStates.erase(key); // 没冻结就不记（切回来保持默认）
-    return;
-  }
+  if (key.empty() || !UnityObjAlive(g_charAnimator)) {g_charStates.erase(key);return;}
   CharFreezeState st;
-  st.frozen = true;
-  st.pose = BuildLivePoseDoc(key.c_str());
+  st.frozen = g_frozen;
+  st.accessoriesFrozen = g_freezeAccessories;
+  st.animatorEnabled = g_animatorWasEnabled;
+  if(g_frozen)st.pose = BuildLivePoseDoc(key.c_str());
   g_charStates[key] = st;
   Log("[CHAR] saved frozen state for '%s' (%d bones, %d accessory)",
       key.c_str(), (int)st.pose.bones.size(), (int)st.pose.accBones.size());
@@ -114,8 +121,9 @@ static void SaveCharStateOnSwitch() {
 
 // 角色切换：新角色已重建完成后调用；冻过就恢复，否则保持默认
 static void RestoreCharStateOnSwitch() {
-  g_curCharKey = CurrentCharKey(); // 实例级 key（模型名 + Animator 指针）
+  g_curCharKey = CurrentCharKey(); // Retained instance generation, separate from model identity.
   auto it = g_charStates.find(g_curCharKey);
+  g_freezeAccessories=it!=g_charStates.end()&&it->second.accessoriesFrozen;
   Log("[CHAR] switch-restore: key='%s' found=%d tableFrozen=%d g_frozen(before)=%d",
       g_curCharKey.c_str(), it != g_charStates.end() ? 1 : 0,
       (it != g_charStates.end() && it->second.frozen) ? 1 : 0, (int)g_frozen);
@@ -144,6 +152,7 @@ static void RestoreCharStateOnSwitch() {
   }
   Log("[CHAR] restoring frozen state for '%s'", g_curCharKey.c_str());
   FreezeCharacter(); // Capture this instance before suppressing its writers.
+  g_animatorWasEnabled=it->second.animatorEnabled;
   ApplyPoseDoc(it->second.pose); // 按骨名恢复（表情骨按策略跳过）
   PinCurrentPose();       // 以恢复后的姿态作为新的冻结基线
   if (g_freezeAccessories) {

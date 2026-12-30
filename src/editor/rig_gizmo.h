@@ -9,6 +9,8 @@
 #include "imgui.h"
 #include "ImGuizmo.h"
 #include "math/quat_math.h"
+#include "adapter_endfield/rig_view.h"
+#include "adapter_endfield/interaction_view.h"
 #include "core/game_hooks.h"
 #include "game/skeleton.h"
 #include "game/freeze.h"
@@ -178,7 +180,11 @@ static bool GetBoneWorldMatrix(void *transform, float out[16]) {
 }
 
 // 从主相机构建 view + projection（列主序）。Unity 矩阵优先，手动回退。
+static const char *g_rigCameraSource="none";
 static bool GetCameraViewProj(float view[16], float proj[16]) {
+  // A view-only read runs even when the editor is closed. Do not depend on
+  // ImGui or substitute a different scene camera for the player's view.
+  if(proj) g_rigCameraSource="none";
   static bool s_camDiagLogged = false;
   auto CamLogOnce = [&](const char *why) {
     if (!s_camDiagLogged) {
@@ -194,7 +200,7 @@ static bool GetCameraViewProj(float view[16], float proj[16]) {
   }
   __try {
     void *cam = Invoke(g_camera_get_main, nullptr);
-    if (!cam && g_object_FindObjectOfType && g_cameraClass) {
+    if (!cam && proj && g_object_FindObjectOfType && g_cameraClass) {
       // get_main 拿不到时兜底：FindObjectOfType<Camera>() 找任意相机
       void *type = il2cpp_class_get_type(g_cameraClass);
       void *typeObj = type ? il2cpp_type_get_object(type) : nullptr;
@@ -209,12 +215,14 @@ static bool GetCameraViewProj(float view[16], float proj[16]) {
       CamLogOnce("Camera.get_main returned null and no fallback");
       return false;
     }
-    if (g_camera_get_worldToCameraMatrix && g_camera_get_projectionMatrix) {
+    if (g_camera_get_worldToCameraMatrix && (!proj || g_camera_get_projectionMatrix)) {
       void *vbox = Invoke(g_camera_get_worldToCameraMatrix, cam);
-      void *pbox = Invoke(g_camera_get_projectionMatrix, cam);
+      if (vbox) memcpy(view, (char *)vbox + 16, 16 * sizeof(float));
+      if (vbox && !proj) return true;
+      void *pbox = proj ? Invoke(g_camera_get_projectionMatrix, cam) : nullptr;
       if (vbox && pbox) {
-        memcpy(view, (char *)vbox + 16, 16 * sizeof(float));
         memcpy(proj, (char *)pbox + 16, 16 * sizeof(float));
+        g_rigCameraSource="matrix";
         return true;
       }
       CamLogOnce("camera matrices returned null");
@@ -228,13 +236,8 @@ static bool GetCameraViewProj(float view[16], float proj[16]) {
     Quat rot = GetBoneWorldRot(ct);
     float wm[16];
     Mat4Compose(pos, rot, wm);
-    view[0] = wm[0];  view[1] = wm[4];  view[2] = wm[8];  view[3] = 0;
-    view[4] = wm[1];  view[5] = wm[5];  view[6] = wm[9];  view[7] = 0;
-    view[8] = wm[2];  view[9] = wm[6];  view[10] = wm[10]; view[11] = 0;
-    view[12] = -(wm[0] * pos.x + wm[4] * pos.y + wm[8] * pos.z);
-    view[13] = -(wm[1] * pos.x + wm[5] * pos.y + wm[9] * pos.z);
-    view[14] = -(wm[2] * pos.x + wm[6] * pos.y + wm[10] * pos.z);
-    view[15] = 1;
+    endfield_rig::CameraView(wm,view);
+    if(!proj) return true;
     float fov = 60.0f;
     if (g_camera_get_fieldOfView) {
       void *boxed = Invoke(g_camera_get_fieldOfView, cam);
@@ -252,6 +255,7 @@ static bool GetCameraViewProj(float view[16], float proj[16]) {
     proj[10] = (farP + nearP) / (nearP - farP); proj[11] = -1.0f;
     proj[12] = 0; proj[13] = 0;
     proj[14] = (2.0f * farP * nearP) / (nearP - farP); proj[15] = 0;
+    g_rigCameraSource="transform";
     return true;
   } __except (1) {
     return false;
@@ -363,11 +367,14 @@ static bool ProjectBone(const Vec3 &w, float &sx, float &sy) {
 }
 
 // 渲染骨骼线 + 关节点（世界 → 屏幕，画在背景层）
-static void DrawSkeletonOverlay() {
+// During a live grab session the rig is a visual reference only. Return
+// whether the cached matrices came from a game camera in this frame.
+static bool DrawSkeletonOverlay(bool allowPicking,const interaction_view::Frame *frame,bool visible) {
   g_inputHoverGizmo = false; // 输入路由：本帧是否指向可拾取关节（下面重算）
-  if (!g_showBones) {
+  g_jointCount = 0;
+  if (!visible) {
     snprintf(g_overlayStatus, sizeof(g_overlayStatus), "off (checkbox)");
-    return;
+    return false;
   }
   static bool s_noBonesLogged = false;
   if (s_humanBoneCount <= 0) {
@@ -377,23 +384,27 @@ static void DrawSkeletonOverlay() {
       s_noBonesLogged = true;
       Log("[RIG] overlay: no human bones captured yet");
     }
-    return;
+    return false;
   }
-  g_jointCount = 0;
   static bool s_okLogged = false;
   if (!s_okLogged) {
     s_okLogged = true;
     Log("[RIG] overlay active: bones=%d", s_humanBoneCount);
   }
-  if (!ComputeProjection()) {
+  if (!frame && !ComputeProjection()) {
     snprintf(g_overlayStatus, sizeof(g_overlayStatus), "projection failed");
-    return;
+    return false;
   }
   snprintf(g_overlayStatus, sizeof(g_overlayStatus),
-           g_useCamera ? "camera ok (bones=%d)" : "ortho fallback (bones=%d)",
+           frame || g_useCamera ? "camera ok (bones=%d)" : "ortho fallback (bones=%d)",
            s_humanBoneCount);
   ImDrawList *dl = ImGui::GetBackgroundDrawList();
   bool useAll = g_fullBones && !s_allBones.empty();
+  const auto display=ImGui::GetIO().DisplaySize;
+  auto projectIndex=[&](size_t i,float &x,float &y) {
+    if(frame) return frame->project(i,display.x,display.y,x,y);
+    return ProjectBone(GetBoneWorldPos(s_allBones[i].transform),x,y);
+  };
   // 父子连线（全骨骼，父关节 → 子关节）
   for (size_t i = 0; i < s_allBones.size(); i++) {
     if (!s_allBones[i].transform)
@@ -406,9 +417,9 @@ static void DrawSkeletonOverlay() {
     if (!RigShowBone(s_allBones[pi].transform, s_allBones[pi].name, useAll))
       continue;
     float a[2], b[2];
-    if (!ProjectBone(GetBoneWorldPos(s_allBones[pi].transform), a[0], a[1]))
+    if (!projectIndex(pi,a[0],a[1]))
       continue;
-    if (!ProjectBone(GetBoneWorldPos(s_allBones[i].transform), b[0], b[1]))
+    if (!projectIndex(i,b[0],b[1]))
       continue;
     dl->AddLine(ImVec2(a[0], a[1]), ImVec2(b[0], b[1]),
                 IM_COL32(150, 170, 200, 160), 1.2f);
@@ -421,7 +432,7 @@ static void DrawSkeletonOverlay() {
     if (!RigShowBone(t, s_allBones[i].name, useAll))
       continue;
     float sx, sy;
-    if (!ProjectBone(GetBoneWorldPos(t), sx, sy))
+    if (!projectIndex(i,sx,sy))
       continue;
     bool sel = (t == g_selectedTransform) ||
                (g_selectedBone >= 0 && g_selectedBone < s_humanBoneCount &&
@@ -447,6 +458,7 @@ static void DrawSkeletonOverlay() {
       g_jointCount++;
     }
   }
+  if (!allowPicking) return frame || g_useCamera;
   // 悬停高亮：光标附近的关节画白色外圈，提示可点击
   ImGuiIO &io = ImGui::GetIO();
   // 输入路由：指针靠近任一关节 → 这片区域归覆盖层（否则点击会被路由给游戏，
@@ -480,6 +492,7 @@ static void DrawSkeletonOverlay() {
   if (hover >= 0 && !hoverIsSelected)
     dl->AddCircle(ImVec2(g_jointSx[hover], g_jointSy[hover]), 10.0f,
                   IM_COL32(255, 255, 255, 230), 0, 1.5f);
+  return g_useCamera;
 }
 
 // 点击拾取：全骨骼（含手指等），点最近的关节点即选中（冻结只限制旋转盘）

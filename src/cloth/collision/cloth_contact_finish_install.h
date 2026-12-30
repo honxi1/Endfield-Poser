@@ -65,7 +65,13 @@ static bool ClothFinishConsumers(void *parent) {
       "EdgeColliderCollisionConstraintKernel$BurstManaged","System.Void",true,edgeArgs,18);
   auto r=ClothFinishMethod(ClothFinishNested(parent,"SolveEdgeBufferAndClearJobKernels"),
       "SolveEdgeBufferAndClearKernel$BurstManaged","System.Void",true,reduceArgs,10);
-  if(!ClothContactRequireCode("finish-edge-managed",e?((MInfo*)e)->mp:nullptr,3342,0x43342eb86afd45ebULL)||
+  if(s_clothInputBoundary1125 || s_clothInputBoundary163) {
+    using namespace poser_cloth_optional;
+    const auto &edge=s_clothInputBoundary1125?FinishEdgeKernel1125:FinishEdgeKernel163;
+    const auto &reduce=s_clothInputBoundary1125?FinishReduceKernel1125:FinishReduceKernel163;
+    if(!poser_cloth_boundary::MappedMethodProfile(hGA,e?(unsigned char*)((MInfo*)e)->mp:nullptr,edge)||
+        !poser_cloth_boundary::MappedMethodProfile(hGA,r?(unsigned char*)((MInfo*)r)->mp:nullptr,reduce))return false;
+  } else if(!ClothContactRequireCode("finish-edge-managed",e?((MInfo*)e)->mp:nullptr,3342,0x43342eb86afd45ebULL)||
       !ClothContactRequireCode("finish-reduce-managed",r?((MInfo*)r)->mp:nullptr,427,0xcd936d8d13b83a22ULL))return false;
   static constexpr ClothLayerCode bodies[]{
     {5753,0x6d5f2a130fef3ba6ULL},{4296,0xd195d01a6ff4401bULL},
@@ -74,24 +80,54 @@ static bool ClothFinishConsumers(void *parent) {
     {391,0xf2dca4ccc7db291aULL},{399,0xba22afcaf33b9c40ULL},
     {493,0x6ecb37e1ab227219ULL},{490,0xf437fe6cc89b05f0ULL},
     {614,0xba8679d9c0b72dfaULL},{610,0xac2994c4cf02be85ULL}};
-  auto module=GetModuleHandleW(L"lib_burst_generated.dll");auto base=(unsigned char*)module;
-  if(!ClothLayerSpan(module,base,sizeof(IMAGE_DOS_HEADER)))return false;auto dos=(const IMAGE_DOS_HEADER*)base;
-  if(dos->e_magic!=IMAGE_DOS_SIGNATURE||dos->e_lfanew<0||dos->e_lfanew>4096)return false;
-  auto nt=(const IMAGE_NT_HEADERS64*)(base+dos->e_lfanew);
-  if(!ClothLayerSpan(module,nt,sizeof(*nt))||nt->Signature!=IMAGE_NT_SIGNATURE||nt->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64||
-      nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC||nt->OptionalHeader.NumberOfRvaAndSizes<=IMAGE_DIRECTORY_ENTRY_EXCEPTION)return false;
-  const size_t size=nt->OptionalHeader.SizeOfImage;const auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-  if(size<4096||size>64*1024*1024||!dir.VirtualAddress||dir.VirtualAddress>=size||dir.Size>size-dir.VirtualAddress||
-      dir.Size<sizeof(RUNTIME_FUNCTION)||dir.Size%sizeof(RUNTIME_FUNCTION)||dir.Size/sizeof(RUNTIME_FUNCTION)>65536||
-      !ClothLayerSpan(module,base+dir.VirtualAddress,dir.Size))return false;
-  const auto entries=(const RUNTIME_FUNCTION*)(base+dir.VirtualAddress);unsigned matches[12]{};
-  for(size_t n=0;n<dir.Size/sizeof(RUNTIME_FUNCTION);++n) {
+  auto module=GetModuleHandleW(L"lib_burst_generated.dll");
+  const RUNTIME_FUNCTION *entries=nullptr;size_t entryCount=0,size=0;
+  if(!ClothLayerExceptionTable(module,entries,entryCount,size))return false;
+  auto base=(unsigned char*)module;unsigned matches[12]{};
+  for(size_t n=0;n<entryCount;++n) {
     const auto &f=entries[n];if(f.BeginAddress>=f.EndAddress||f.EndAddress>size)return false;
-    for(unsigned k=0;k<12;++k)if(f.EndAddress-f.BeginAddress==bodies[k].bytes&&ClothLayerBody(module,base+f.BeginAddress,bodies[k]))++matches[k];
+    for(unsigned k=0;k<12;++k) {
+      const auto &current=s_clothInputBoundary1125?poser_cloth_optional::FinishBurst1125[k]:poser_cloth_optional::FinishBurst163[k];
+      const ClothLayerCode expected=(s_clothInputBoundary1125||s_clothInputBoundary163)?ClothLayerCode{current.bytes,current.hash}:bodies[k];
+      if(f.EndAddress-f.BeginAddress==expected.bytes&&ClothLayerBody(module,base+f.BeginAddress,expected))++matches[k];
+    }
   }
   for(auto n:matches)if(n!=1)return false;return true;
 }
 static struct ClothFinishInstallState {bool attempted=false;void *targets[3]{};uint64_t patched[3]{};} s_clothFinishInstall;
+static bool ClothFinishProducerReviewed(unsigned char *step,unsigned char *collision) {
+  using namespace poser_cloth_optional;
+  using poser_cloth_boundary::MappedMethodProfile;
+  using poser_cloth_boundary::DirectCallAt;
+  const auto &FinishStep=s_clothInputBoundary1125?FinishStep1125:FinishStep163;
+  const auto &FinishDistance=s_clothInputBoundary1125?FinishDistance1125:FinishDistance163;
+  const auto &FinishCollision=s_clothInputBoundary1125?FinishCollision1125:FinishCollision163;
+  const auto &FinishEdgeSchedule=s_clothInputBoundary1125?FinishEdgeSchedule1125:FinishEdgeSchedule163;
+  const auto &FinishReduceSchedule=s_clothInputBoundary1125?FinishReduceSchedule1125:FinishReduceSchedule163;
+  const auto FinishFirstDistanceCall=s_clothInputBoundary1125?FinishFirstDistanceCall1125:FinishFirstDistanceCall163;
+  const auto FinishCollisionCall=s_clothInputBoundary1125?FinishCollisionCall1125:FinishCollisionCall163;
+  const auto FinishSecondDistanceCall=s_clothInputBoundary1125?FinishSecondDistanceCall1125:FinishSecondDistanceCall163;
+  const auto FinishEdgeCall=s_clothInputBoundary1125?FinishEdgeCall1125:FinishEdgeCall163;
+  const auto FinishReduceCall=s_clothInputBoundary1125?FinishReduceCall1125:FinishReduceCall163;
+  auto &i=s_clothFinishInstall;auto &h=s_clothFinishHooks;
+  const auto base=(unsigned char*)hGA;
+  if(!MappedMethodProfile(hGA,step,FinishStep)||
+      !MappedMethodProfile(hGA,(unsigned char*)i.targets[0],FinishDistance)||
+      !MappedMethodProfile(hGA,collision,FinishCollision)||
+      !MappedMethodProfile(hGA,base+FinishEdgeSchedule.rva,FinishEdgeSchedule)||
+      !MappedMethodProfile(hGA,base+FinishReduceSchedule.rva,FinishReduceSchedule))return false;
+  // The second distance pass still follows edge collision. Schedule2's closed
+  // job ABI is also checked at the exact producer call before a view is borrowed.
+  if(!DirectCallAt(step,FinishFirstDistanceCall+5,FinishFirstDistanceCall,i.targets[0])||
+      !DirectCallAt(step,FinishCollisionCall+5,FinishCollisionCall,collision)||
+      !DirectCallAt(step,FinishSecondDistanceCall+5,FinishSecondDistanceCall,i.targets[0])||
+      !DirectCallAt(collision,FinishEdgeCall+5,FinishEdgeCall,base+FinishEdgeSchedule.rva)||
+      !DirectCallAt(collision,FinishReduceCall+5,FinishReduceCall,base+FinishReduceSchedule.rva))return false;
+  i.targets[1]=base+FinishEdgeSchedule.rva;i.targets[2]=base+FinishReduceSchedule.rva;
+  h.firstSite=step+FinishFirstDistanceCall+5;h.secondSite=step+FinishSecondDistanceCall+5;
+  h.edgeSite=collision+FinishEdgeCall+5;h.reduceSite=collision+FinishReduceCall+5;
+  return true;
+}
 static bool ClothFinishScheduleSignature(void *method,bool reduce) {
   static void *attempted[2]{};static bool accepted[2]{};
   const int slot=reduce?1:0;if(method==attempted[slot])return accepted[slot];
@@ -126,8 +162,12 @@ static bool ClothInstallFinishMainThread() {
   auto s=step?(unsigned char*)((MInfo*)step)->mp:nullptr;
   auto c=collider?(unsigned char*)((MInfo*)collider)->mp:nullptr;
   i.targets[0]=distance?((MInfo*)distance)->mp:nullptr;
-  if(!ClothFinishLayout(collision,false)||!ClothFinishLayout(collision,true)||!ClothFinishConsumers(collision)||
-      !ClothContactRequireCode("finish-step-prefix",s,5053,0x62a059b98962ddb5ULL)||
+  if(!ClothFinishLayout(collision,false)||!ClothFinishLayout(collision,true)||!ClothFinishConsumers(collision))
+    return ClothFinishReject("native-producer-or-consumer-unconfirmed");
+  if(s_clothInputBoundary1125 || s_clothInputBoundary163) {
+    if(!ClothFinishProducerReviewed(s,c))return ClothFinishReject("native-reviewed-producer-or-schedule-unconfirmed");
+  } else {
+  if(!ClothContactRequireCode("finish-step-prefix",s,5053,0x62a059b98962ddb5ULL)||
       !ClothContactRequireCode("finish-distance",i.targets[0],1162,0x35520ec184c8f111ULL)||
       !ClothContactRequireCode("finish-collision",c,1166,0x85eddce644e55ee3ULL))return ClothFinishReject("native-producer-or-consumer-unconfirmed");
   unsigned count=0;void *sites[2]{};
@@ -148,6 +188,27 @@ static bool ClothInstallFinishMainThread() {
   i.targets[2]=ClothContactUniqueCall(cold,958,584,0xfd85bfc35118a0e9ULL,"finish-reduce-schedule",&h.reduceSite);
   if(!i.targets[1]||!i.targets[2]||uintptr_t(h.edgeSite)>=uintptr_t(h.reduceSite))return ClothFinishReject("native-schedule-ABI-unconfirmed");
   h.firstSite=sites[0];h.secondSite=sites[1];
+  }
+#ifdef POSER_APPLEPIE
+  poser_aph::Queue({
+    poser_aph::Site<1140, ClothFinishDistance>(i.targets[0], &h.distance,
+        "ptr(sret16*,self*,job16*,MethodInfo*)", "Cloth finish distance"),
+    poser_aph::Site<1141, ClothFinishEdge>(i.targets[1], &h.edge,
+        "ptr(sret16*,EdgeJob*,i32*,Ref*,i32,job16*,MethodInfo*)", "Cloth finish edge"),
+    poser_aph::Site<1142, ClothFinishReduce>(i.targets[2], &h.reduce,
+        "ptr(sret16*,ReduceJob*,i32*,Ref*,i32,job16*,MethodInfo*)", "Cloth finish reduce")},
+    [](bool ok) {
+      auto& hooks = s_clothFinishHooks;
+      auto& install = s_clothFinishInstall;
+      if (!ok) { hooks.installed=false; ClothFinishReject("native-producer-hook-failed"); return; }
+      for (int n=0;n<3;++n) install.patched[n]=eiem_cloth_input::Fingerprint(
+          static_cast<unsigned char*>(install.targets[n]),42);
+      s_clothFinishSignature=ClothFinishScheduleSignature;
+      hooks.installed=true;
+      Log("[CLOTH-CONTACT-FINISH] APH installed");
+    });
+  return false;
+#else
   void *hooks[]{(void*)ClothFinishDistance,(void*)ClothFinishEdge,(void*)ClothFinishReduce};
   void **originals[]{(void**)&h.distance,(void**)&h.edge,(void**)&h.reduce};int created=0;
   for(;created<3;++created)if(MH_CreateHook(i.targets[created],hooks[created],originals[created])!=MH_OK)break;
@@ -160,6 +221,8 @@ static bool ClothInstallFinishMainThread() {
   }
   for(int n=0;n<3;++n)i.patched[n]=eiem_cloth_input::Fingerprint((unsigned char*)i.targets[n],42);
   s_clothFinishSignature=ClothFinishScheduleSignature;h.installed=true;
-  Log("[CLOTH-CONTACT-FINISH] stage=installed nativeConsumers=12 producerSignatures=verified passes=%d scope=owned-long-panel-Move-edges originalDistancePasses=2 workerHook=0 globalFrequencyChange=0",eiem_cloth_finish::Passes);
+  Log("[CLOTH-CONTACT-FINISH] stage=installed profile=%s nativeConsumers=12 producerSignatures=verified passes=%d scope=owned-long-panel-Move-edges originalDistancePasses=2 workerHook=0 globalFrequencyChange=0",
+      s_clothInputBoundary1125?"2026-11":s_clothInputBoundary163?"1.6.3":"legacy",eiem_cloth_finish::Passes);
   return true;
+#endif
 }

@@ -2,9 +2,11 @@
 #include "base.h"
 #include "il2cpp_api.h"
 #include "math/frame_cadence.h"
+#include "game_tasks.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <optional>
 
 void GameFrameTick();
 static double FrameNow() {
@@ -14,24 +16,31 @@ static double FrameNow() {
 }
 static std::atomic<bool> g_frameRunning{false};
 static std::atomic<double> g_lastRenderTick{-1e30};
-static std::atomic<double> g_nextIndependentTick{0};
 static std::atomic<unsigned> g_frameBusy{0};
 static std::atomic<DWORD> g_frameGameThreadId{0};
-static HANDLE g_frameWorker = nullptr, g_frameStop = nullptr;
 static void *g_frameCountMethod = nullptr;
 static poser::FrameCadence g_frameCadence;
 static poser::FrameCadence g_maintenanceCadence;
 struct FrameDiagnostics {
   double hz = 0, maxGapMs = 0, maxCostMs = 0;
   bool gameDriven = false;
-  int source = 0; // 0 independent, 1 camera, 2 SRP, 3 character update, 4 camera manager
+  int source = 0; // 0 unavailable, 1 camera, 2 SRP, 3 character, 4 manager, 5 VR render
   unsigned busy = 0;
 };
 static void (*g_renderPoseFinish)(int frame) = nullptr;
+static bool (*g_frameThreadAllowed)() = nullptr;
 static void (*g_gameMaintenance)() = nullptr; // main-thread release jobs, including while disabled
+static void (*g_afterGameRender)(int frame) = nullptr;
+static void (*g_beforeGameRender)(int frame) = nullptr;
+static bool (*g_vrBeforeRender)(int frame) = nullptr;
+static void (*g_vrAfterRender)() = nullptr;
+// Main-thread, lock-independent clock latch. Must not touch editor-owned state.
+static void (*g_beforeFrameLock)(int frame) = nullptr;
+static std::atomic<bool> g_captureRenderActive{false};
 static FrameDiagnostics g_frameDiagnostics; // protected by g_poseMutex
 static bool RunFrameTick(bool fromGame, int frame = -1, int source = 1) {
-  if (RuntimeClosing() || (!g_frameRunning.load() && !(fromGame && g_gameMaintenance)))
+  if (!fromGame || !g_frameThreadAllowed || !g_frameThreadAllowed()) return false;
+  if (RuntimeClosing() || (!g_frameRunning.load() && !g_gameMaintenance))
     return false;
   double now = FrameNow();
   if (fromGame) {
@@ -53,17 +62,13 @@ static bool RunFrameTick(bool fromGame, int frame = -1, int source = 1) {
     Guard(bool &b) : v(b) { v = true; }
     ~Guard() { v = false; }
   } guard(nested);
-  // Attach only during an actual fallback tick, after acquiring the lock.
-  // Never keep a managed thread alive while the worker sleeps or waits.
-  if (!fromGame && !g_frameCadence.fallbackDue(now,g_lastRenderTick.load())) return false;
   const bool maintenanceDue=fromGame && g_gameMaintenance &&
       (frame>=0 ? g_maintenanceCadence.gameDue(frame)
                 : g_maintenanceCadence.fallbackDue(now,-1e30));
   const bool tickDue=g_frameRunning.load() &&
-      (fromGame ? g_frameCadence.gameDue(frame)
-                : g_frameCadence.fallbackDue(now,g_lastRenderTick.load()));
+      (frame>=0 ? g_frameCadence.gameDue(frame) : now-g_frameCadence.lastStep>=1.0/120);
   if(!maintenanceDue && !tickDue)return false;
-  RuntimeThreadScope runtime;
+  RuntimeThreadScope runtime(false);
   if (!runtime.ready) return false;
   // Character, camera-manager and render callbacks can all arrive in one
   // frame. Deduplicate release/prefetch work too, including while disabled.
@@ -72,14 +77,12 @@ static bool RunFrameTick(bool fromGame, int frame = -1, int source = 1) {
     g_gameMaintenance();
   }
   if (!g_frameRunning.load()) return false;
-  if (fromGame ? !g_frameCadence.gameDue(frame)
-               : !g_frameCadence.fallbackDue(now, g_lastRenderTick.load())) return false;
+  if (frame>=0 ? !g_frameCadence.gameDue(frame) : now-g_frameCadence.lastStep<1.0/120) return false;
   static double window = 0, gap = 0, cost = 0;
   static unsigned count = 0;
   if (std::isfinite(g_frameCadence.lastStep))
     gap = (std::max)(gap, (now - g_frameCadence.lastStep) * 1000);
-  g_frameCadence.stepped(now, fromGame ? frame : -1);
-  g_nextIndependentTick.store(now + 1.0 / 120);
+  g_frameCadence.stepped(now,frame);
   GameFrameTick();
   cost = (std::max)(cost, (FrameNow() - now) * 1000);
   g_frameDiagnostics.gameDriven = fromGame;
@@ -110,24 +113,30 @@ static int ReadUnityFrameCount() {
 using CameraPreCullFn = void(__fastcall *)(void *, void *);
 static CameraPreCullFn g_originalPreCull = nullptr;
 static void FinishGameRenderPose(int frame,int source) {
-  if(frame<0||(source!=1&&source!=2&&source!=4)||!g_renderPoseFinish||!g_frameRunning.load()||RuntimeClosing())return;
+  if(frame<0||(source!=1&&source!=2&&source!=4&&source!=5)||!g_renderPoseFinish||!g_frameRunning.load()||RuntimeClosing())return;
   std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
   if(!lock.owns_lock())return;
   static thread_local bool nested=false;if(nested)return;
-  RuntimeThreadScope runtime;if(!runtime.ready)return;
+  RuntimeThreadScope runtime(false);if(!runtime.ready)return;
   struct Guard {bool &v;Guard(bool &b):v(b){v=true;}~Guard(){v=false;}} guard(nested);
   g_renderPoseFinish(frame);
 }
 static void SampleGameRenderFrame(int source) {
+  if(RuntimeClosing() || !g_frameThreadAllowed || !g_frameThreadAllowed())return;
   if (!g_frameRunning.load() && !g_gameMaintenance)
     return;
   try {
+    // Frame-count reflection is a managed call too. Admit/register this
+    // callback before invoking it, and retain admission through the tick.
+    // Never attach/detach a thread owned by the game: skip unregistered calls.
+    RuntimeThreadScope runtime(false);
+    if (!runtime.ready) return;
     int frame = ReadUnityFrameCount();
-    if (frame >= 0 || !g_frameRunning.load())
-      RunFrameTick(true, frame, source);
+    if(frame>=0&&g_beforeFrameLock)g_beforeFrameLock(frame);
+    RunFrameTick(true, frame, source);
     FinishGameRenderPose(frame,source);
   } catch (...) {
-    Log("[FRAME] game callback failed; keeping independent fallback");
+    Log("[FRAME] game callback failed; waiting for the next game callback");
   }
 }
 static void __fastcall FrameCameraPreCull(void *camera, void *method) {
@@ -135,22 +144,82 @@ static void __fastcall FrameCameraPreCull(void *camera, void *method) {
     g_originalPreCull(camera, method);
   SampleGameRenderFrame(1);
 }
-// Unity 2021/2022's AtomicSafetyHandle is a 16-byte aggregate. Preserve its
-// complete value and the trailing MethodInfo argument; validate metadata first.
+// Release players can omit AtomicSafetyHandle. Select the three- or
+// four-parameter ABI from metadata; never cast one native signature to another.
 struct FrameSafetyHandle {
   uint64_t raw[2];
 };
+using SrpRenderLoop3Fn = void(__fastcall *)(void *, void *, void *, void *);
 using SrpRenderLoopFn = void(__fastcall *)(void *, void *, void *,
                                            FrameSafetyHandle, void *);
+static SrpRenderLoop3Fn g_originalSrpLoop3 = nullptr;
 static SrpRenderLoopFn g_originalSrpLoop = nullptr;
-static void __fastcall FrameSrpLoop(void *pipeline, void *loop, void *requests,
-                                    FrameSafetyHandle safety, void *method) {
+static bool FrameRenderReady(){return g_originalSrpLoop3||g_originalSrpLoop;}
+static void FrameSrpBefore(void *requests,int arity) {
+  if(RuntimeClosing() || !g_frameThreadAllowed || !g_frameThreadAllowed())return;
+  static bool reported=false;
+  if(!requests&&!reported){reported=true;Log("[FRAME] SRP render callback active arity=%d",arity);}
   // Render-request passes can be probes/off-screen work; sample the normal
   // loop.
   if (!requests)
     SampleGameRenderFrame(2);
-  if (g_originalSrpLoop)
-    g_originalSrpLoop(pipeline, loop, requests, safety, method);
+  if(!requests&&g_captureRenderActive&&g_beforeGameRender&&!RuntimeClosing()) {
+    std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
+    if(lock.owns_lock()) {
+      RuntimeThreadScope runtime(false);
+      if(runtime.ready)g_beforeGameRender(ReadUnityFrameCount());
+    }
+  }
+}
+static void FrameSrpAfter(void *requests) {
+  if(!g_frameThreadAllowed || !g_frameThreadAllowed())return;
+  if(!requests&&g_captureRenderActive&&g_afterGameRender&&!RuntimeClosing()) {
+    std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
+    if(lock.owns_lock()) {
+      RuntimeThreadScope runtime(false);
+      if(runtime.ready)try {g_afterGameRender(ReadUnityFrameCount());}
+      catch(...) {Log("[FRAME] post-render callback failed");}
+    }
+  }
+}
+// Keep the admitted runtime alive until the original render has finished.
+// Never hold the pose mutex across the game's renderer.
+struct FrameVrPass {
+  std::optional<RuntimeThreadScope> runtime;
+  void (*restore)()=nullptr;
+  explicit FrameVrPass(void *requests) {
+    if(requests || !g_vrBeforeRender || !g_vrAfterRender || g_captureRenderActive ||
+       RuntimeClosing() || !g_frameThreadAllowed || !g_frameThreadAllowed()) return;
+    std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
+    if(!lock.owns_lock() || !runtime.emplace(false).ready) return;
+    try {
+      if(g_vrBeforeRender(ReadUnityFrameCount())) restore=g_vrAfterRender;
+    } catch(...) {
+#ifdef POSER_DESKTOP_ONLY
+      Log("[Desktop] begin camera pass failed");
+#else
+      Log("[VR] begin pass failed");
+#endif
+    }
+  }
+  ~FrameVrPass() { if(restore) restore(); }
+};
+static void __fastcall FrameSrpLoop3(void *pipeline,void *loop,void *requests,void *method) {
+  FrameSrpBefore(requests,3);
+  if(g_originalSrpLoop3) {
+    FrameVrPass vr(requests);
+    g_originalSrpLoop3(pipeline,loop,requests,method);
+  }
+  FrameSrpAfter(requests);
+}
+static void __fastcall FrameSrpLoop(void *pipeline, void *loop, void *requests,
+                                    FrameSafetyHandle safety, void *method) {
+  FrameSrpBefore(requests,4);
+  if(g_originalSrpLoop) {
+    FrameVrPass vr(requests);
+    g_originalSrpLoop(pipeline,loop,requests,safety,method);
+  }
+  FrameSrpAfter(requests);
 }
 static bool FrameParameterClass(void *method, int index, const char *space,
                                 const char *name) {
@@ -167,114 +236,61 @@ static bool FrameParameterClass(void *method, int index, const char *space,
 }
 static bool ValidateSrpSignature(void *method) {
   if (!method || sizeof(void *) != 8 || !il2cpp_method_get_return_type ||
-      !il2cpp_type_get_type)
+      !il2cpp_type_get_type||!il2cpp_method_get_param_count||!il2cpp_method_get_flags)
     return false;
-  using ValueSizeFn = int32_t (*)(void *, uint32_t *);
-  using MethodFlagsFn = uint32_t (*)(void *, uint32_t *);
-  auto valueSize = reinterpret_cast<ValueSizeFn>(
-      GetProcAddress(hGA, "il2cpp_class_value_size"));
-  auto flags = reinterpret_cast<MethodFlagsFn>(
-      GetProcAddress(hGA, "il2cpp_method_get_flags"));
+  const auto count=il2cpp_method_get_param_count(method);
+  if(count!=3&&count!=4)return false;
   uint32_t implementationFlags = 0;
-  if (!valueSize || !flags || !(flags(method, &implementationFlags) & 0x10) ||
+  if (!(il2cpp_method_get_flags(method, &implementationFlags) & 0x10) ||
       il2cpp_type_get_type(il2cpp_method_get_return_type(method)) != 1 ||
       !FrameParameterClass(method, 0, "UnityEngine.Rendering",
                            "RenderPipelineAsset") ||
-      !FrameParameterClass(method, 1, "System", "IntPtr") ||
-      !FrameParameterClass(method, 3, "Unity.Collections.LowLevel.Unsafe",
-                           "AtomicSafetyHandle"))
+      !FrameParameterClass(method, 1, "System", "IntPtr"))
     return false;
   int requestType = il2cpp_type_get_type(il2cpp_method_get_param(method, 2));
   if (requestType != 0x12 && requestType != 0x15 && requestType != 0x1c)
     return false; // class, generic List<...> or System.Object, never a value
+  if(count==3)return true;
+  if(!il2cpp_class_value_size||!FrameParameterClass(method,3,"Unity.Collections.LowLevel.Unsafe","AtomicSafetyHandle"))return false;
   uint32_t alignment = 0;
   void *safety = il2cpp_class_from_type(il2cpp_method_get_param(method, 3));
-  return valueSize(safety, &alignment) == sizeof(FrameSafetyHandle);
+  return il2cpp_class_value_size(safety, &alignment) == sizeof(FrameSafetyHandle);
 }
-static void InstallFrameHook() {
+static bool InstallFrameHook() {
   size_t count = 0;
   void **assemblies = il2cpp_domain_get_assemblies(il2cpp_domain_get(), &count);
   void *camera = FindClass("UnityEngine", "Camera", assemblies, count);
   void *time = FindClass("UnityEngine", "Time", assemblies, count);
   g_frameCountMethod = FindMethod(time, "get_frameCount", 0);
   bool ok = g_frameCountMethod &&
-            Hook(FindMethod(camera, "FireOnPreCull", 1), "Camera.FireOnPreCull",
-                 (void *)FrameCameraPreCull, (void **)&g_originalPreCull);
+            StartupHook<1010, FrameCameraPreCull>(FindMethod(camera, "FireOnPreCull", 1),
+                "Camera.FireOnPreCull", "void(Camera*,MethodInfo*)", &g_originalPreCull, true);
   void *manager = FindClass("UnityEngine.Rendering", "RenderPipelineManager",
                             assemblies, count);
-  void *srpMethod = FindMethod(manager, "DoRenderLoop_Internal", 4);
-  bool srp = g_frameCountMethod && ValidateSrpSignature(srpMethod) &&
-             Hook(srpMethod, "RenderPipelineManager.DoRenderLoop_Internal",
-                  (void *)FrameSrpLoop, (void **)&g_originalSrpLoop);
-  Log("[FRAME] hooks: built-in=%d SRP=%d; independent 120 Hz fallback "
-      "available",
-      int(ok), int(srp));
-}
-static DWORD WINAPI FrameWorker(LPVOID) {
-  HANDLE timer = CreateWaitableTimerExW(
-      nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
-  if (!timer)
-    timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-  while (g_frameRunning.load() && !RuntimeClosing()) {
-    try {
-      RunFrameTick(false);
-    } catch (...) {
-      Log("[FRAME] independent tick failed");
-    }
-    if (timer) {
-      double now = FrameNow();
-      double delay =
-          now - g_lastRenderTick.load() <= .25
-              ? 1.0 / 120
-              : (std::max)(.0001, g_nextIndependentTick.load() - now);
-      LARGE_INTEGER due;
-      due.QuadPart = -LONGLONG(delay * 1e7);
-      if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-        HANDLE waits[] = {g_frameStop, timer};
-        if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0)
-          break;
-      } else if (WaitForSingleObject(g_frameStop, 1) == WAIT_OBJECT_0)
-        break;
-    } else if (WaitForSingleObject(g_frameStop, 1) == WAIT_OBJECT_0)
-      break;
+  bool srp=false;int srpArity=0;
+  if(g_frameCountMethod)for(int arity:{3,4}) {
+    auto method=FindMethod(manager,"DoRenderLoop_Internal",arity);
+    const bool valid=ValidateSrpSignature(method);
+    Log("[FRAME] SRP candidate arity=%d method=%p signature=%d",arity,method,int(valid));
+    if(!valid)continue;
+    srp=arity==3?StartupHook<1011, FrameSrpLoop3>(method,"RenderPipelineManager.DoRenderLoop_Internal(3)",
+        "void(RenderPipelineAsset*,intptr,requests*,MethodInfo*)", &g_originalSrpLoop3, true):
+      StartupHook<1012, FrameSrpLoop>(method,"RenderPipelineManager.DoRenderLoop_Internal(4)",
+        "void(RenderPipelineAsset*,intptr,requests*,AtomicSafetyHandle16,MethodInfo*)", &g_originalSrpLoop, true);
+    if(srp){srpArity=arity;break;}
   }
-  if (timer)
-    CloseHandle(timer);
-  return 0;
+  Log("[FRAME] hooks: built-in=%d SRP=%d arity=%d; game-thread execution only",
+      int(ok), int(srp),srpArity);
+  return ok || srp;
 }
+// Runtime writes are admitted only by verified game callbacks. Losing those
+// callbacks pauses playback instead of running Unity APIs on a worker thread.
 static void StartGameFrameDriver() {
-  if (RuntimeClosing() || g_frameWorker || g_frameRunning.load())
-    return;
-  g_frameStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!g_frameStop) {
-    Log("[FRAME] cannot create stop event");
-    return;
-  }
-  g_frameCadence = {};
-  g_maintenanceCadence = {};
-  g_lastRenderTick.store(-1e30);
-  g_frameRunning.store(true);
-  g_frameWorker = CreateThread(nullptr, 0, FrameWorker, nullptr, 0, nullptr);
-  if (!g_frameWorker)
-    Log("[FRAME] cannot create fallback worker");
+  if(RuntimeClosing() || g_frameRunning.exchange(true))return;
+  std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+  g_maintenanceCadence={};g_frameCadence={};g_lastRenderTick.store(-1e30);
 }
 static void StopGameFrameDriver() {
   g_frameRunning.store(false);
-  if (g_frameStop)
-    SetEvent(g_frameStop);
-  if (g_frameWorker) {
-    DWORD joined=WaitForSingleObject(g_frameWorker,RuntimeClosing()?1500:INFINITE);
-    if (joined!=WAIT_OBJECT_0) {
-      Log("[EXIT] frame worker still finishing; handles retained, no forced termination");
-      return;
-    }
-    CloseHandle(g_frameWorker);
-    g_frameWorker = nullptr;
-  }
-  if (g_frameStop) {
-    CloseHandle(g_frameStop);
-    g_frameStop = nullptr;
-  }
-  // A callback that already entered must finish before restoring the actor.
-  if (!RuntimeClosing()) { std::lock_guard<std::recursive_mutex> barrier(g_poseMutex); }
+  if(!RuntimeClosing()) {std::lock_guard<std::recursive_mutex> barrier(g_poseMutex);}
 }

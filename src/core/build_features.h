@@ -5,6 +5,9 @@
 #ifndef POSER_ENABLE_LAYERED_OVERLAY
 #define POSER_ENABLE_LAYERED_OVERLAY 0
 #endif
+#ifndef POSER_ENABLE_XXMI_BRIDGE
+#define POSER_ENABLE_XXMI_BRIDGE 0
+#endif
 
 #if POSER_ENABLE_LAYERED_OVERLAY != 0 && POSER_ENABLE_LAYERED_OVERLAY != 1
 #error POSER_ENABLE_LAYERED_OVERLAY must be 0 or 1
@@ -16,4 +19,8 @@
 #define POSER_BUILD_DESCRIPTION "Endfield Poser - in-game posing plugin [layered-overlay=0]"
 #endif
 
+#endif
+
+#ifndef POSER_BUILD_FEATURES
+#define POSER_BUILD_FEATURES POSER_BUILD_DESCRIPTION
 #endif

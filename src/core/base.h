@@ -1,23 +1,25 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <mutex>
 // Serialize GUI and HTTP pose access; recursive for shared control entrypoints.
-static std::recursive_mutex g_poseMutex;
+inline std::recursive_mutex g_poseMutex;
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <string>
 #include "plugin_paths.h"
 
 #include "core/version.h" // 版本号唯一来源（资源文件 src/poser.rc 也读它）
 
 #define POSER_STRINGIFY2(x) #x
 #define POSER_STRINGIFY(x) POSER_STRINGIFY2(x)
-#define POSER_VERSION POSER_STRINGIFY(POSER_VERSION_MAJOR) "." POSER_STRINGIFY(POSER_VERSION_MINOR) "." POSER_STRINGIFY(POSER_VERSION_PATCH)
+#define POSER_VERSION POSER_VERSION_PREFIX POSER_STRINGIFY(POSER_VERSION_MAJOR) "." POSER_STRINGIFY(POSER_VERSION_MINOR) "." POSER_STRINGIFY(POSER_VERSION_PATCH)
 
 static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION g_logLock;
-static const wchar_t *g_logPath = nullptr; // 打开失败时用来自动重试
+static std::wstring g_logPath; // 打开失败时用来自动重试
 static DWORD g_logRetryAt = 0;             // 重试节流（GetTickCount）
 
 // 同一进程里可能同时存在多个插件实例（代理加载一次、插件管理器再加载一次）。
@@ -26,14 +28,14 @@ static DWORD g_logRetryAt = 0;             // 重试节流（GetTickCount）
 // 用 FILE_APPEND_DATA 而不是 GENERIC_WRITE + 手动 seek：前者由系统保证每次都写到
 // 当时的文件末尾，多个实例同时写也不会互相覆盖。
 static void OpenLogAttempt() {
-  g_logHandle = CreateFileW(g_logPath, FILE_APPEND_DATA,
+  g_logHandle = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 static void OpenLog(const wchar_t *path) {
   InitializeCriticalSection(&g_logLock);
-  g_logPath = path;
+  g_logPath = path ? path : L"";
   OpenLogAttempt();
   if (g_logHandle == INVALID_HANDLE_VALUE) {
     char msg[192] = {};
@@ -46,7 +48,7 @@ static void OpenLog(const wchar_t *path) {
 
 // 打开失败（或写入中失效）后低频重试，最多每 5 秒一次，避免整个会话没有日志。
 static void RetryLogIfNeeded() {
-  if (g_logHandle != INVALID_HANDLE_VALUE || !g_logPath)
+  if (g_logHandle != INVALID_HANDLE_VALUE || g_logPath.empty())
     return;
   DWORD now = GetTickCount();
   if (g_logRetryAt && (DWORD)(now - g_logRetryAt) < 5000)
@@ -88,6 +90,46 @@ void Log(const char *fmt, ...) {
     g_logHandle = INVALID_HANDLE_VALUE;
   }
   LeaveCriticalSection(&g_logLock);
+}
+
+// Preserve the first trace and any changed fault without flooding the log from
+// a render callback. RVAs can be looked up in the matching build's link map.
+inline LONG LogNativeException(const char* operation, EXCEPTION_POINTERS* detail,
+                               std::atomic<uintptr_t>& last) {
+  const auto& record = *detail->ExceptionRecord;
+  const auto ip = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+  if (last.exchange(ip, std::memory_order_relaxed) == ip) return EXCEPTION_EXECUTE_HANDLER;
+  Log("[SEH] %s code=0x%08lX ip=%p access=%p", operation, record.ExceptionCode,
+      record.ExceptionAddress, record.NumberParameters >= 2
+          ? reinterpret_cast<void*>(record.ExceptionInformation[1]) : nullptr);
+#if defined(_M_X64)
+  CONTEXT registers = *detail->ContextRecord;
+  __try {
+    for (unsigned i = 0; i < 8 && registers.Rip; ++i) {
+      HMODULE module = nullptr;
+      wchar_t path[MAX_PATH]{};
+      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(registers.Rip), &module))
+        GetModuleFileNameW(module, path, MAX_PATH);
+      const wchar_t* name = wcsrchr(path, L'\\');
+      Log("[SEH] frame=%u module=%ls rva=0x%llX", i, name ? name+1 : path,
+          registers.Rip - reinterpret_cast<uintptr_t>(module));
+      DWORD64 base = 0;
+      auto function = RtlLookupFunctionEntry(registers.Rip, &base, nullptr);
+      if (!function) {
+        registers.Rip = *reinterpret_cast<const DWORD64*>(registers.Rsp);
+        registers.Rsp += sizeof(DWORD64);
+      } else {
+        void* handler = nullptr;
+        DWORD64 frame = 0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, registers.Rip, function,
+                         &registers, &handler, &frame, nullptr);
+      }
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {}
+#endif
+  return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // ---- IL2CPP 布局常量（对象内常用偏移，需与版本匹配，探测失败时回落）----

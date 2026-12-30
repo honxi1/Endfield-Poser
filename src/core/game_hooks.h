@@ -10,6 +10,9 @@
 
 #include "base.h"
 #include "il2cpp_api.h"
+#ifdef POSER_APPLEPIE
+#include "game_tasks.h"
+#endif
 #include "math/quat_math.h"
 #include "math/edit_selection.h"
 
@@ -17,30 +20,7 @@
 #include <cstring>
 
 // ---- Unity HumanBodyBones 枚举（55 根，标准顺序；新版 Unity 含 UpperChest=54）----
-enum HumanBodyBones {
-  Hips = 0, LeftUpperLeg = 1, RightUpperLeg = 2,
-  LeftLowerLeg = 3, RightLowerLeg = 4, LeftFoot = 5, RightFoot = 6,
-  Spine = 7, Chest = 8, UpperChest = 54,
-  Neck = 9, Head = 10,
-  LeftShoulder = 11, RightShoulder = 12,
-  LeftUpperArm = 13, RightUpperArm = 14,
-  LeftLowerArm = 15, RightLowerArm = 16,
-  LeftHand = 17, RightHand = 18,
-  LeftToes = 19, RightToes = 20,
-  LeftEye = 21, RightEye = 22, Jaw = 23,
-  LeftThumbProximal = 24, LeftThumbIntermediate = 25, LeftThumbDistal = 26,
-  LeftIndexProximal = 27, LeftIndexIntermediate = 28, LeftIndexDistal = 29,
-  LeftMiddleProximal = 30, LeftMiddleIntermediate = 31, LeftMiddleDistal = 32,
-  LeftRingProximal = 33, LeftRingIntermediate = 34, LeftRingDistal = 35,
-  LeftLittleProximal = 36, LeftLittleIntermediate = 37, LeftLittleDistal = 38,
-  RightThumbProximal = 39, RightThumbIntermediate = 40, RightThumbDistal = 41,
-  RightIndexProximal = 42, RightIndexIntermediate = 43, RightIndexDistal = 44,
-  RightMiddleProximal = 45, RightMiddleIntermediate = 46, RightMiddleDistal = 47,
-  RightRingProximal = 48, RightRingIntermediate = 49, RightRingDistal = 50,
-  RightLittleProximal = 51, RightLittleIntermediate = 52, RightLittleDistal = 53,
-  LastBone = 55,
-};
-static const int kHumanBoneCount = 55;
+#include "game/actor_types.h"
 
 static const char *HumanBoneName(int b) {
   static const char *const names[kHumanBoneCount] = {
@@ -69,14 +49,9 @@ static const char *HumanBoneName(int b) {
 // ---- 全局状态 ----
 static void *g_playerController = nullptr;
 static void *g_pcClass = nullptr; // PlayerController 类（实例补捞用）
-static void *g_mainCharEntity = nullptr;
-static void *g_charAnimator = nullptr;
-static void *g_charAnimComp = nullptr; // Entity animation record; only toggle if verified as Behaviour.
 static void *g_animatorClass = nullptr; // UnityEngine.Animator 类（角色捕获字段扫描用）
-static volatile bool g_charChanged = false; // hook 捕获新角色后置真，GUI 消费后复位
 // 冻结状态：由 freeze.h 维护；低层模块（如 smc_morph.h 的每帧写回）只读它做闸门，
 // 避免解冻后仍然覆盖游戏的动画/表情写入。
-static bool g_frozen = false;
 static volatile LONG g_characterSwitchDepth = 0;
 // Observed on the game's character-selection callback, never on our workers.
 static volatile LONG g_gameLogicThreadId = 0;
@@ -84,8 +59,9 @@ static bool CharacterSwitchInProgress() {
   return InterlockedCompareExchange(&g_characterSwitchDepth, 0, 0) != 0;
 }
 // Shared ownership flag: web edits must not race the MMD playback writer.
+static bool MmdOwnsCurrentActor(); // Implemented by the player; editor controls use actor ownership.
 static volatile LONG g_mmdOwnsPose = 0;
-static bool MmdOwnsPose() { return InterlockedCompareExchange(&g_mmdOwnsPose, 0, 0) != 0; }
+static bool MmdOwnsPose();
 static void (*g_beforeCharacterChange)(void *nextEntity) = nullptr;
 static SRWLOCK g_pendingCharacterLock = SRWLOCK_INIT;
 static void *g_pendingController = nullptr;
@@ -94,7 +70,6 @@ static std::atomic<bool> g_pendingSelection{false};
 static bool CharacterSelectionPending() { return g_pendingSelection.load(); }
 static poser::EditSelection g_editSelection;
 static bool g_preserveGripOnHandoff = false;
-static void *g_captureEntity = nullptr; // Keep retrying while the model loads.
 static bool UnityObjAlive(void *obj);
 static void *SafeGetComponentTransform(void *component);
 static void ConsumeCapturedCharacter();
@@ -145,6 +120,8 @@ static void *g_camera_get_fieldOfView = nullptr;
 static void *g_camera_set_fieldOfView = nullptr; // Camera.set_fieldOfView（FOV 滑条）
 static void *g_camera_get_worldToCameraMatrix = nullptr; // Camera.get_worldToCameraMatrix
 static void *g_camera_get_projectionMatrix = nullptr;    // Camera.get_projectionMatrix
+static void *g_camera_get_stableProjection = nullptr;
+static void *g_camera_get_rect = nullptr;
 static void *g_skinnedMeshRendererClass = nullptr; // UnityEngine.SkinnedMeshRenderer
 static void *g_smr_get_sharedMesh = nullptr;        // get_sharedMesh
 static void *g_smr_get_bones = nullptr;
@@ -247,6 +224,8 @@ static void ResolveGameApi() {
           FindMethod(camClass, "get_worldToCameraMatrix", 0);
       g_camera_get_projectionMatrix =
           FindMethod(camClass, "get_projectionMatrix", 0);
+      g_camera_get_stableProjection = FindMethod(camClass, "get_nonJitteredProjectionMatrix", 0);
+      g_camera_get_rect = FindMethod(camClass, "get_rect", 0);
       Log("[POSER] Camera: class=%p get_main=%p wtc=%p proj=%p findOfType=%p",
           camClass, g_camera_get_main, g_camera_get_worldToCameraMatrix,
           g_camera_get_projectionMatrix, g_object_FindObjectOfType);
@@ -530,6 +509,12 @@ static void HookedSetMainCharacter(void *self, void *entity, bool flag, void *me
   }
 }
 
+#ifdef POSER_APPLEPIE
+static void QueueInitialCharacterCapture() {
+  poser::GameThreadTasks().submit(TryCaptureFromPlayerController, std::chrono::seconds(30));
+}
+#endif
+
 // 安装 PlayerController.SetMainCharacter hook（IL2CPP Resolve() 之后调用）
 static void InstallSetMainCharacterHook() {
   __try {
@@ -563,10 +548,14 @@ static void InstallSetMainCharacterHook() {
       return;
     }
 
-    if (Hook(setMainChar, "PlayerController.SetMainCharacter",
-             (void *)HookedSetMainCharacter, (void **)&g_originalSetMainCharacter)) {
+    if (StartupHook<1013, HookedSetMainCharacter>(setMainChar, "PlayerController.SetMainCharacter",
+             "void(self*,Entity*,bool8,MethodInfo*)", &g_originalSetMainCharacter)) {
       Log("[POSER] SetMainCharacter hooked");
+#ifdef POSER_APPLEPIE
+      QueueInitialCharacterCapture();
+#else
       TryCaptureFromPlayerController(); // 尝试补捞当前已就绪角色
+#endif
     }
   } __except (1) {
   }

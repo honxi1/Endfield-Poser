@@ -20,15 +20,31 @@ struct TimelineAdmission {
     const bool suppress=held||wasHeld;wasHeld=held;return suppress;
   }
 };
+// Playback owns its wait budget independently of background/frozen preparation.
+// The caller observes holding only for an active body session outside preview;
+// pausing that same active session does not restart its budget.
+class PlaybackWaitBudget {
+  uint64_t ticket_=0,started_=0;
+  bool holding_=false;
+public:
+  void Reset() {ticket_=started_=0;holding_=false;}
+  void Observe(uint64_t ticket,uint64_t now,bool holding) {
+    if(!holding) {Reset();return;}
+    if(!holding_||ticket_!=ticket) {ticket_=ticket;started_=now;holding_=true;}
+  }
+  uint64_t Elapsed(uint64_t now)const {return holding_&&now>=started_?now-started_:0;}
+  bool Expired(uint64_t now,uint64_t budget)const {return holding_&&Elapsed(now)>=budget;}
+};
 class StartGate {
   std::atomic<uint64_t> stamp_{0}, generation_{0};
   std::atomic<uint32_t> backend_{0};
   uintptr_t owner_=0;
   uint64_t serial_=0, started_=0;
   int readyFrame_=-1;
+  bool fallback_=false;
 public:
   uint64_t Arm(uint32_t backend,uint64_t generation,uintptr_t owner,uint64_t now) {
-    if(Matches(backend,generation,owner) && State()!=Preparation::Idle)return Ticket();
+    if(Matches(backend,generation,owner) && (State()!=Preparation::Idle||fallback_))return Ticket();
     Cancel();
     owner_=owner;started_=now;readyFrame_=-1;
     backend_.store(backend,std::memory_order_relaxed);
@@ -36,7 +52,17 @@ public:
     stamp_.store((++serial_<<3)|uint64_t(Preparation::Waiting),std::memory_order_release);
     return Ticket();
   }
+  bool Fallback()const{return fallback_;}
+  // Only the original live actor may start a native-only session after all
+  // enhanced outputs have been restored. Never re-arm the failed ticket.
+  bool NativeLiveReady(uint64_t generation,uintptr_t actor,bool live,bool restoring)const {
+    return live && actor && fallback_ && State()==Preparation::Idle && !restoring &&
+           Matches(1u,generation,actor);
+  }
+  void BeginFallback(){fallback_=true;}
+  void FinishFallback(){Cancel();fallback_=true;}
   void Cancel() {
+    fallback_=false;
     stamp_.store(++serial_<<3,std::memory_order_release);readyFrame_=-1;
   }
   uint64_t Ticket()const{return stamp_.load(std::memory_order_acquire)>>3;}

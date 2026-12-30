@@ -106,6 +106,7 @@ static bool ClothBoneOwnedConfigure() {
       !ClothValue(SurfaceMethod(il2cpp_object_get_class(prebuild),"UsePreBuild","System.Boolean"),prebuild,prebuilt)||prebuilt)return false;
   std::vector<void*> roots,colliders;for(int n=0;n<s.profile->rootCount;++n)roots.push_back(ClothTarget(s.bones[s.profile->roots[n]].bone));for(const auto &r:s.colliders)colliders.push_back(ClothTarget(r));
   ClothBoneOwnedStep("new-BBC-native-configuration");
+  if(!ClothCalfPrepare(s.calfColliders,colliders,s.profile->component))return false;
   if(!SurfaceEnum(data,"clothType","BeyondDynamicBone.ClothProcess.ClothType","BoneCloth")||
       !SurfaceEnum(data,"connectionMode","BeyondDynamicBone.RenderSetupData.BoneConnectionMode","SequentialLoopMesh")||
       !SurfaceList(data,"rootBones","System.Collections.Generic.List<UnityEngine.Transform>","UnityEngine.Transform",roots)||
@@ -131,10 +132,10 @@ static bool ClothBoneOwnedConstruct() {
   if(!go||!label)return false;
   const bool constructed=ClothInvoke(ClothMethod(g_gameObjectClass,".ctor","System.Void","System.String"),go,args,unused);
   s.owned.gameObject=ClothProtect(go);s.lease=s.owned.gameObject.handle!=0;
-  if(!s.lease){void *destroyArgs[]{go};ClothInvoke(ClothMethod(SurfaceClass("UnityEngine","Object"),"Destroy","System.Void","UnityEngine.Object",true),nullptr,destroyArgs,unused);return false;}
+  if(!s.lease){if(constructed){void *destroyArgs[]{go};ClothInvoke(ClothMethod(SurfaceClass("UnityEngine","Object"),"Destroy","System.Void","UnityEngine.Object",true),nullptr,destroyArgs,unused);}return false;}
   bool off=false;if(!constructed||!SurfaceCall(go,"SetActive","System.Boolean",&off))return false;
   auto transform=CollisionTransform(go);s.transform=ClothProtect(transform);if(!s.transform.handle)return false;
-  s_clothOwnedRoots.push_back(s.transform);
+  if(!ClothRegisterOwnedRoot(s.transform))return false;
   ClothBoneOwnedStep("private-object-parent-and-scene");
   if(!SurfaceTRS(transform,CollisionTransform(ClothTarget(s_cloth.animator)),{},{0,0,0,1},{1,1,1}))return false;
   int scene=0;if(!ClothScene(transform,scene)||scene!=s_cloth.scene)return false;
@@ -172,7 +173,7 @@ static bool ClothBoneOwnedPolicy(bool active) {
   auto &s=ClothBoneState();auto process=CollisionGc(s.process[1]);void *team=nullptr,*manager=nullptr;ClothInputArray parameters{};int edge=-1,mode=-2;float ratio=NAN;bool enabled=false,skip=true;
   void *constraint=nullptr,*list=nullptr,*field=nullptr;int point=-1;
   if(!CollisionList(CollisionGc(s.candidateData),constraint,list)||!CollisionModeMetadata(il2cpp_object_get_class(constraint),field,point,edge))return false;
-  if(!ClothBoneTeamRegistered(process,s.team[1])||!ClothBoneOwnedVolumes(true)||!CollisionProcessMode(process,mode)||mode!=edge||
+  if(!ClothBoneTeamRegistered(process,s.team[1])||!ClothBoneOwnedVolumes(true)||!ClothCalfRegistration(s.calfColliders,process,s.team[1],true)||!CollisionProcessMode(process,mode)||mode!=edge||
       !ClothBoneContactTeam(s.team[1],process,team)||!ClothInputTeamField(team,"animationPoseRatio","System.Single",ratio)||!std::isfinite(ratio)||fabsf(ratio)>1e-6f||
       !ClothContactManager("get_Team","BeyondDynamicBone.TeamManager",manager)||!ClothInputArrayOpen(manager,"parameterArray","BeyondDynamicBone.ClothParameters",parameters))return false;
   auto box=ClothInputArrayBox(parameters,s.team[1]);if(!box||!CollisionParameterMode(box,mode)||mode!=edge)return false;
@@ -251,7 +252,7 @@ static void ClothBoneOwnedCleanup() {
   void *go=nullptr;const auto life=ClothInspect(o.gameObject,go);
   if(life==ClothLife::Unreadable)return;
   if(life==ClothLife::Alive){if(!o.destroyIssued&&o.destroyAttempts<3){++o.destroyAttempts;void *args[]{go};o.destroyIssued=ClothInvoke(ClothMethod(SurfaceClass("UnityEngine","Object"),"Destroy","System.Void","UnityEngine.Object",true),nullptr,args,unused);}return;}
-  const auto id=s.transform.id;s_clothOwnedRoots.erase(std::remove_if(s_clothOwnedRoots.begin(),s_clothOwnedRoots.end(),[&](const ClothRef &r){return r.id==id;}),s_clothOwnedRoots.end());
+  ClothUnregisterOwnedRoot(s.transform);
   ClothFree(o.gameObject);s.tx.phase=eiem_cloth_rebuild::Phase::Complete;
   ClothBoneNote(s.failed?"unowned-candidate-failed-private-BBC-removed":"unowned-BBC-removed-native-control-returned");ClothBoneDropReferences();
 }

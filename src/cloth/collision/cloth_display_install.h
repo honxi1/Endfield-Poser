@@ -48,21 +48,16 @@ static void *ClothDisplayKernel(void *cls) {
 static bool ClothDisplayBurstVerified(HMODULE module) {
   static constexpr ClothLayerCode bodies[]{
     {1521,0xe8b5a3df4e82663dULL},{1252,0x821a567fdde942dfULL},{1573,0xba606218704ffb6eULL},{1358,0xf28d5e80efe4ac41ULL},{1673,0xa7a75bd91cd3de27ULL},{1483,0x4a011d7a3a8bb059ULL}};
-  auto base=(unsigned char*)module;
-  if(!ClothLayerSpan(module,base,sizeof(IMAGE_DOS_HEADER)))return false;
-  auto dos=(const IMAGE_DOS_HEADER*)base;
-  if(dos->e_magic!=IMAGE_DOS_SIGNATURE||dos->e_lfanew<0||dos->e_lfanew>4096)return false;
-  auto nt=(const IMAGE_NT_HEADERS64*)(base+dos->e_lfanew);
-  if(!ClothLayerSpan(module,nt,sizeof(*nt))||nt->Signature!=IMAGE_NT_SIGNATURE||nt->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64||
-      nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC||nt->OptionalHeader.NumberOfRvaAndSizes<=IMAGE_DIRECTORY_ENTRY_EXCEPTION)return false;
-  const size_t size=nt->OptionalHeader.SizeOfImage;const auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-  if(size<4096||size>64*1024*1024||!dir.VirtualAddress||dir.VirtualAddress>=size||dir.Size>size-dir.VirtualAddress||
-      dir.Size<sizeof(RUNTIME_FUNCTION)||dir.Size%sizeof(RUNTIME_FUNCTION)||dir.Size/sizeof(RUNTIME_FUNCTION)>65536||
-      !ClothLayerSpan(module,base+dir.VirtualAddress,dir.Size))return false;
-  const auto entries=(const RUNTIME_FUNCTION*)(base+dir.VirtualAddress);unsigned matches[6]{};
-  for(size_t n=0;n<dir.Size/sizeof(RUNTIME_FUNCTION);++n) {
+  const RUNTIME_FUNCTION *entries=nullptr;size_t entryCount=0,size=0;
+  if(!ClothLayerExceptionTable(module,entries,entryCount,size))return false;
+  auto base=(unsigned char*)module;unsigned matches[6]{};
+  for(size_t n=0;n<entryCount;++n) {
     const auto &e=entries[n];if(e.BeginAddress>=e.EndAddress||e.EndAddress>size)return false;
-    for(unsigned k=0;k<6;++k)if(e.EndAddress-e.BeginAddress==bodies[k].bytes&&ClothLayerBody(module,base+e.BeginAddress,bodies[k]))++matches[k];
+    for(unsigned k=0;k<6;++k) {
+      const auto &current=s_clothInputBoundary1125?poser_cloth_optional::DisplayBurst1125[k]:poser_cloth_optional::DisplayBurst163[k];
+      const ClothLayerCode expected=(s_clothInputBoundary1125||s_clothInputBoundary163)?ClothLayerCode{current.bytes,current.hash}:bodies[k];
+      if(e.EndAddress-e.BeginAddress==expected.bytes&&ClothLayerBody(module,base+e.BeginAddress,expected))++matches[k];
+    }
   }
   for(unsigned m:matches)if(m!=1)return false;
   return true;
@@ -73,6 +68,9 @@ struct ClothDisplayInstallState {
 static bool ClothInstallDisplayMainThread() {
   if(!ClothOnMainThread()||!s_clothSurfaceAtBoundary||s_clothInputUpdateDepth!=1)return false;
   auto &s=s_clothDisplayInstall;
+#ifdef POSER_APPLEPIE
+  if (s.attempted && !s.patched) return false;
+#endif
   if(s_clothDisplaySetCount)return ClothContactCode(s.target,7,s.patched);
   if(s.attempted)return false;s.attempted=true;
   auto cls=SurfaceClass("BeyondDynamicBone","SimulationManager"),job=ClothDisplayNested(cls,"CalcDisplayPositionJob");
@@ -81,11 +79,33 @@ static bool ClothInstallDisplayMainThread() {
   auto kernel=ClothDisplayKernel(ClothDisplayNested(cls,"CalcDisplayPositionJobKernels"));
   s.producer=producer?(unsigned char*)((MInfo*)producer)->mp:nullptr;
   s.target=setter?(unsigned char*)((MInfo*)setter)->mp:nullptr;
-  if(!ClothDisplayLayout(job)||!ClothContactRequireCode("display-producer",s.producer,1081,0xb587141af3068e66ULL)||
-      !ClothContactRequireCode("display-counter-setter",s.target,7,0xef625ca43c061f4cULL)||
-      !ClothContactRequireCode("display-managed-kernel",kernel?((MInfo*)kernel)->mp:nullptr,1621,0x51880b9d60834732ULL)||
-      ClothContactUniqueCall(s.producer,1081,7,0xef625ca43c061f4cULL,"display-counter-call",&s_clothDisplayCallsite)!=s.target||
+  bool codeVerified=false;
+  if(s_clothInputBoundary1125 || s_clothInputBoundary163) {
+    using namespace poser_cloth_optional;
+    const auto &producerProfile=s_clothInputBoundary1125?DisplayProducer1125:DisplayProducer163;
+    const auto &kernelProfile=s_clothInputBoundary1125?DisplayKernel1125:DisplayKernel163;
+    const auto call=s_clothInputBoundary1125?DisplayCounterCall1125:DisplayCounterCall163;
+    codeVerified=poser_cloth_boundary::MappedMethodProfile(hGA,s.producer,producerProfile)&&
+        poser_cloth_boundary::MappedMethodProfile(hGA,kernel?(unsigned char*)((MInfo*)kernel)->mp:nullptr,kernelProfile)&&
+        ClothContactRequireCode("display-counter-setter",s.target,7,0xef625ca43c061f4cULL)&&
+        poser_cloth_boundary::DirectCallAt(s.producer,call+5,call,s.target);
+    if(codeVerified)s_clothDisplayCallsite=s.producer+call+5;
+  } else codeVerified=ClothContactRequireCode("display-producer",s.producer,1081,0xb587141af3068e66ULL)&&
+      ClothContactRequireCode("display-counter-setter",s.target,7,0xef625ca43c061f4cULL)&&
+      ClothContactRequireCode("display-managed-kernel",kernel?((MInfo*)kernel)->mp:nullptr,1621,0x51880b9d60834732ULL)&&
+      ClothContactUniqueCall(s.producer,1081,7,0xef625ca43c061f4cULL,"display-counter-call",&s_clothDisplayCallsite)==s.target;
+  if(!ClothDisplayLayout(job)||!codeVerified||
       !ClothDisplayBurstVerified(GetModuleHandleW(L"lib_burst_generated.dll")))return ClothDisplayReject("producer-or-consumer-ABI-unconfirmed");
+#ifdef POSER_APPLEPIE
+  poser_aph::Queue({poser_aph::Site<1150, ClothDisplaySetCount>(s.target, &s_clothDisplaySetCount,
+      "void(Job*,i32,MethodInfo*)", "Cloth display count")}, [](bool ok) {
+    auto& install=s_clothDisplayInstall;
+    if (!ok) { install.patched=0; ClothDisplayReject("producer-hook-install-failed"); return; }
+    install.patched=eiem_cloth_input::Fingerprint(install.target,7);
+    Log("[CLOTH-DISPLAY] APH installed");
+  });
+  return false;
+#else
   auto status=MH_CreateHook(s.target,(void*)ClothDisplaySetCount,(void**)&s_clothDisplaySetCount);const bool created=status==MH_OK;
   if(created)status=MH_EnableHook(s.target);
   if(status!=MH_OK) {
@@ -93,6 +113,8 @@ static bool ClothInstallDisplayMainThread() {
     return ClothDisplayReject("producer-hook-install-failed");
   }
   s.patched=eiem_cloth_input::Fingerprint(s.target,7);
-  Log("[CLOTH-DISPLAY] stage=installed scope=exact-main-thread-producer nativeConsumers=6 managedSignature=verified borrowedView=until-master-complete workerHook=0 schedulerChanges=0 sourceArrayWrites=0");
+  Log("[CLOTH-DISPLAY] stage=installed profile=%s scope=exact-main-thread-producer nativeConsumers=6 managedSignature=verified borrowedView=until-master-complete workerHook=0 schedulerChanges=0 sourceArrayWrites=0",
+      s_clothInputBoundary1125?"2026-11":s_clothInputBoundary163?"1.6.3":"legacy");
   return true;
+#endif
 }

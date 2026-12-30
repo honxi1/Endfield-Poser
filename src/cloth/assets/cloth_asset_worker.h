@@ -18,7 +18,9 @@ struct InstalledSource {
   std::unique_ptr<Manifest> manifest;
   void Ready(const std::wstring &root,const std::atomic<bool> *cancel=nullptr){
     if(vfs){vfs->cancel=cancel;if(vfs->game==root&&vfs->StillCurrent()&&manifest&&Digest(vfs->Read(manifest->sourceName))==manifest->sourceHash)return;}
-    auto next=std::make_unique<Vfs>();next->cancel=cancel;next->Open(root);auto names=std::make_unique<Manifest>();names->Load(*next);Need(next->StillCurrent(),"auto-index-changed-during-warmup");
+    auto next=std::make_unique<Vfs>();next->cancel=cancel;next->Open(root);auto names=std::make_unique<Manifest>();names->Load(*next);
+    Need(!names->assets.empty()&&!names->bundles.empty()&&next->StillCurrent()&&
+         Digest(next->Read(names->sourceName))==names->sourceHash,"auto-index-changed-during-warmup");
     vfs=std::move(next);manifest=std::move(names);
   }
 };

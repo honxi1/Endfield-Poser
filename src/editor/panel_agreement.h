@@ -53,9 +53,9 @@ static const char *kTermsLines[] = {
     "付费内容与游戏资源。",
     "",
     "五、许可与分发",
-    "本项目在 GitHub 上免费开源，整体按 AGPL-3.0 发布。如果您是通过付费渠道获得"
-    "本插件的，可以直接去仓库免费获取；请不要售卖本插件本体却不提供仓库地址与售后支持。"
-    "完整条款见仓库 README 的「用户协议与免责声明」。",
+    "AwakenCore Poser · Copyright (c) 2026 honxi1。自有宿主代码采用 AGPL-3.0-only。"
+    "许可全文见 LICENSE，其他贡献者、上游来源和第三方声明见 THIRD_PARTY_NOTICES。"
+    "Endfield Poser 公开版可在 GitHub 免费获取。完整说明见仓库 README。",
     "",
     "六、免责",
     "作者不对使用本插件造成的任何损失负责（包括但不限于账号封禁、数据丢失、"

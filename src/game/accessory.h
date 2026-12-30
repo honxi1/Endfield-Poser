@@ -24,28 +24,6 @@ static const char *const kPhysicsClassSubstrings[] = {
     "DynamicBone", "CommonDynamicBone", "Cloth", "MagicaCloth",
     "SpringBone", "BoneWind", nullptr};
 
-struct AccessoryBone {
-  void *transform;
-  char name[128];
-  int parentIdx;  // 原始遍历列表中的父骨下标（-1 = 根）
-  int chainId;    // 所属从骨链 id
-  bool locked;    // 锁定：钉在当前姿势，恢复等操作跳过
-  bool faceDriven; // 表情驱动骨（脸/唇/眉/眼/颊/舌…）：由 SMC 表情链路负责，
-                   // 冻结维持不能每帧把它们钉回快照，否则和表情互抢（"眼睛嘴巴抖"）
-  Vec3 localPos;
-  Quat localRot;
-  Vec3 frozenPos; // 冻结瞬间姿态（"复位到冻结时刻"用，不随手动编辑改变）
-  Quat frozenRot;
-  std::vector<void *> physicsComps; // 该骨 GameObject 上的物理/布料组件实例
-};
-
-struct AccessoryChain {
-  int rootBoneIdx;
-  char name[128];
-  bool physicsEnabled;
-  std::vector<int> bones; // 链上骨在 s_accessoryBones 中的下标
-};
-
 struct RawAccessoryBone {
   void *transform;
   char name[128];
@@ -53,8 +31,6 @@ struct RawAccessoryBone {
   bool humanoid;
 };
 
-static std::vector<AccessoryBone> s_accessoryBones;
-static std::vector<AccessoryChain> s_accessoryChains;
 static std::vector<RawAccessoryBone> s_rawBones;
 
 // 内部辅助骨/表情驱动骨/物理碰撞体/挂点等：摆姿用不到，两种模式都不显示

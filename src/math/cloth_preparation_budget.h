@@ -5,21 +5,22 @@ namespace cloth_schedule {
 // Native completion, active simulation and restoration never use this gate.
 struct PreparationBudget {
   int frame=-1, owner=-1;
-  unsigned waiting=0, next=0;
+  uint64_t waiting=0;
+  unsigned next=0;
   double startMs=-1;
-  void cancel(unsigned actor) {if(actor<5)waiting&=~(1u<<actor);}
+  void cancel(unsigned actor) {if(actor<64)waiting&=~(uint64_t(1)<<actor);}
   bool acquire(unsigned actor,int currentFrame,double nowMs) {
-    if(actor>=5||currentFrame<0)return false;
-    waiting|=1u<<actor;
+    if(actor>=64||currentFrame<0)return false;
+    waiting|=uint64_t(1)<<actor;
     if(frame!=currentFrame) {
       frame=currentFrame;owner=-1;startMs=-1;
-      for(unsigned k=0;k<5;++k) {const unsigned n=(next+k)%5;
-        if(waiting&(1u<<n)) {owner=int(n);next=(n+1)%5;break;}}
+      for(unsigned k=0;k<64;++k) {const unsigned n=(next+k)%64;
+        if(waiting&(uint64_t(1)<<n)) {owner=int(n);next=(n+1)%64;break;}}
     }
     if(owner!=int(actor))return false;
     if(startMs<0)startMs=nowMs;
     if(nowMs-startMs>=4)return false;
-    waiting&=~(1u<<actor);return true;
+    waiting&=~(uint64_t(1)<<actor);return true;
   }
 };
 }

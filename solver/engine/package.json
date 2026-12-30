@@ -1,0 +1,33 @@
+{
+  "name": "@awaken-core/pose-solver",
+  "version": "0.3.0-dev.17",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "author": "honxi1",
+  "type": "module",
+  "files": [
+    "bin",
+    "src",
+    "LICENSE",
+    "NOTICE.md",
+    "licenses"
+  ],
+  "description": "Host-independent AwakenCore full-body motion and gesture solver",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./protocol": "./src/protocol.mjs",
+    "./scene": "./src/scene/index.mjs",
+    "./performance": "./src/performance/index.mjs",
+    "./interaction": "./src/interaction/public.mjs",
+    "./three-adapter": "./src/three-adapter/index.mjs",
+    "./research": "./src/research/index.mjs"
+  },
+  "scripts": {
+    "start": "node bin/local-solver.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "three": "0.180.0"
+  }
+}

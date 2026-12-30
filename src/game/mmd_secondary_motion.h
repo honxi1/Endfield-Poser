@@ -2,6 +2,7 @@
 #include "math/secondary_body_motion.h"
 #include "integrations/secondary_bone_profiles.h"
 #include "integrations/sbm_mmd_api.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -67,11 +68,14 @@ struct Driver {
 };
 struct State {
   std::shared_ptr<Driver> driver;
+  std::array<Vec3,2> chestOffset{};
+  float chestWeight=0;
   double retryAt=0;
-  std::string status=u8"等待 MMD 动作播放";
+  std::string status=u8"等待角色接管";
 };
 inline void Stop(State &s,bool alive,bool restore=true) {
   if(s.driver) {if(restore)s.driver->restore(alive);else s.driver->release();s.driver.reset();}
+  s.chestOffset={};s.chestWeight=0;
   s.retryAt=0;s.status=u8"已恢复原有第二骨骼姿态";
 }
 // Original SBM cannot be safely suppressed. A cooperative DLL is optional;
@@ -95,10 +99,7 @@ bool Prepare(State &s,void *actor,const std::string &model,const Bones &bones,co
   auto d=std::make_shared<Driver>();d->actor=actor;d->token=++nextToken;
   auto find=[&](const char *name) {for(int i=0;i<int(bones.size());++i)if(!strcmp(bones[i].name,name))return i;return -1;};
   int indices[2]={-1,-1};
-  for(const auto &p:profiles)if(model==p.model){indices[0]=find(p.right);indices[1]=find(p.left);break;}
-  if(indices[0]<0||indices[1]<0)for(const auto &p:fallbackPairs) {
-    int r=find(p[0]),l=find(p[1]);if(r>=0&&l>=0){indices[0]=r;indices[1]=l;break;}
-  }
+  ResolvePair(model,find,indices[0],indices[1]);
   if(indices[0]<0||indices[1]<0){s.status=u8"当前模型没有支持的第二骨骼，保持原样";return false;}
   Vec3 points[2],parentPos[2];Quat parentRot[2];
   for(int n=0;n<2;++n) {
@@ -161,6 +162,7 @@ void Tick(State &s,void *actor,const std::string &model,const Bones &bones,const
   for(int n=0;n<2;++n) {
     auto r=d.spring[n].step(samples[n],now,cursor,epoch,playing,cfg);
     if(!(strength>0))r={};
+    else r.offset=secondary_body::ContactOffset(r.offset,s.chestOffset[n],s.chestWeight,cfg);
     d.peakAngle=(std::max)(d.peakAngle,Len(r.angle));d.peakOffset=(std::max)(d.peakOffset,Len(r.offset));
     d.target[n]=NormQ(d.basis[n]*secondary_body::RotationVector(r.angle)*Conj(d.basis[n])*d.original[n]);
     d.targetPos[n]=d.originalPos[n]+d.basis[n]*(r.offset*d.positionScale[n]);

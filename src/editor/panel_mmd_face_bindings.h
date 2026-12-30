@@ -43,7 +43,13 @@ static void DrawMmdFaceBindings() {
   static int editSource=0;static char filter[128]{};
   ImGui::Combo(u8"编辑映射表",&editSource,u8"角色专属映射\0固定表情映射\0");
   const bool native=editSource==1;
-  const auto catalog=SMCManualCatalog();
+  static int cachedExtraCount = -1;
+  static std::vector<mmd_face_controls::Native> cachedCatalog;
+  if (cachedExtraCount != s_extraMorphCount) {
+    cachedCatalog = SMCManualCatalog();
+    cachedExtraCount = s_extraMorphCount;
+  }
+  const auto &catalog = cachedCatalog;
   ImGui::TextWrapped(u8"每条动作表情可组合多个目标，并分别调整强度。修改自动保存；实际使用方式由上方各部位设置决定。");
   ImGui::TextWrapped(u8"冻结角色或暂停单人播放后，可按住按钮预览标签或整组组合，松开恢复。原始名称放在悬停提示中。");
   if(!g_frozen&&!MmdOwnsPose()) {
@@ -79,6 +85,7 @@ static void DrawMmdFaceBindings() {
         auto &t=targets[row];ImGui::PushID(row);
         auto targetLabel=t.name.empty()?std::string(u8"选择表情"):MmdBindingLabel(t.name,t.index,native,catalog);
         if(!t.name.empty()&&t.index<0)targetLabel=u8"缺失表情";
+        else if(native&&t.index>=0&&!MmdBindingUsable(t.index,true))targetLabel+=u8"（当前角色不可用）";
         ImGui::SetNextItemWidth((std::max)(poser_ui::Scale(130),ImGui::GetContentRegionAvail().x-poser_ui::Scale(155)));
         if(ImGui::BeginCombo("##target",targetLabel.c_str())) {
           const int count=native?int(catalog.size()):m.characterFace?int(m.characterFace->morphs.size()):0;
@@ -87,6 +94,7 @@ static void DrawMmdFaceBindings() {
             if(!native&&!m.characterFace->morphs[i].supported)continue;
             const auto &name=native?catalog[i].name:m.characterFace->morphs[i].name;
             auto option=MmdBindingLabel(name,id,native,catalog);
+            if(native&&!MmdBindingUsable(id,true))option+=u8"（当前角色不可用）";
             ImGui::PushID(i);
             if(ImGui::Selectable(option.c_str(),t.index==id,0,ImVec2(poser_ui::Scale(160),0))) {
               t.name=name;t.index=id;changed=true;

@@ -1,3 +1,9 @@
-*.bin binary
-*.bundle binary
-*.br binary
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bin -text
+*.br -text
+*.bundle -text
+*.json -text
+*.mjs -text
+*.txt -text
+LICENSE -text

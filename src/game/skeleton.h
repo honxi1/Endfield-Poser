@@ -14,24 +14,10 @@
 #include <vector>
 #include <cstring>
 
-struct BoneHandle {
-  HumanBodyBones humanBone;
-  void *transform;
-  char name[128];
-  bool locked; // 锁定后：ApplyPoseSnapshot 等操作跳过此骨
-  Vec3 localPos;
-  Quat localRot;
-};
-
-static BoneHandle s_humanBones[kHumanBoneCount];
-static int s_humanBoneCount = 0;
 
 // A-pose 基线（游戏最初姿态）：姿态库现已改为按"绝对 local 变换"保存/加载，
 //   不再依赖此基线，避免角色重进/换场景后基线漂移导致姿态偏移；
 //   下方 s_restRot/s_restPos 仅用于旧格式(restRel=true)文件的兼容还原。
-static Quat s_restRot[kHumanBoneCount];
-static Vec3 s_restPos[kHumanBoneCount];
-static bool s_restCaptured = false;
 
 // 捕获当前姿态为 A-pose 基线（角色首次出现时调用）
 static void CaptureRestPose() {
@@ -355,13 +341,6 @@ static void ApplyPoseDoc(const PoseDoc &doc) {
 }
 
 // ---- 全骨骼采集（供 Blender 桥接/完整摆姿；不止 Humanoid 22 根）----
-struct AllBone {
-  void *transform = nullptr;
-  void *parent = nullptr;
-  char name[128] = {0};
-  int parentIdx = -1; // -1 = 根
-};
-static std::vector<AllBone> s_allBones;
 static void *FindBoneByNameInAll(const char *name) {
   if (!name)
     return nullptr;
@@ -370,7 +349,6 @@ static void *FindBoneByNameInAll(const char *name) {
       return b.transform;
   return nullptr;
 }
-static int s_bonesRev = 0; // 骨骼列表版本号（角色切换重建时 +1，Blender 桥接据此自动刷新）
 
 static void CollectAllBonesRecursive(void *t, void *parent, int depth) {
   if (!t || depth > 64 || s_allBones.size() >= 4096)

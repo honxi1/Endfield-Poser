@@ -1,6 +1,7 @@
 #pragma once
 // VMD reader and time-domain sampling. No game or Windows dependencies.
 #include "math/quat_math.h"
+#include "math/mmd_bone_names.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -102,21 +103,6 @@ struct Reader {
     return decode(s, 932);
   }
 };
-// Normalize common ASCII/full-width variants without changing Japanese names.
-inline std::string Name(std::string s) {
-  const char *from[] = {u8"０", u8"１", u8"２", u8"３", u8"４", u8"５",
-                        u8"６", u8"７", u8"８", u8"９", u8"Ｉ", u8"Ｋ"};
-  const char *to[] = {"0", "1", "2", "3", "4", "5",
-                      "6", "7", "8", "9", "I", "K"};
-  for (size_t i = 0; i < 12; i++) {
-    size_t p = 0;
-    while ((p = s.find(from[i], p)) != s.npos) {
-      s.replace(p, std::strlen(from[i]), to[i]);
-      p++;
-    }
-  }
-  return s;
-}
 struct Curve {
   float x1 = 0, y1 = 0, x2 = 1, y2 = 1;
 };
@@ -155,6 +141,10 @@ struct IkKey {
   uint32_t frame = 0;
   bool enabled = true;
 };
+struct VisibilityKey {
+  uint32_t frame = 0;
+  bool visible = true;
+};
 struct CameraKey {
   uint32_t frame = 0;
   float distance = -45, fov = 30;
@@ -171,12 +161,20 @@ struct MotionClip {
   std::map<std::string, std::vector<BoneKey>> bones;
   std::map<std::string, std::vector<MorphKey>> morphs;
   std::map<std::string, std::vector<IkKey>> ik;
+  std::vector<VisibilityKey> visibility;
   std::vector<CameraKey> cameras;
   uint32_t lastFrame = 0;
   size_t boneKeys = 0, morphKeys = 0;
   std::vector<std::string> warnings;
   double duration() const { return lastFrame / 30.0; }
-  bool empty() const { return bones.empty() && morphs.empty() && cameras.empty(); }
+  bool empty() const { return bones.empty() && morphs.empty() && cameras.empty() && visibility.empty(); }
+  double modelDuration() const {
+    uint32_t last = 0;
+    for (const auto &kv : bones) if (!kv.second.empty()) last = (std::max)(last, kv.second.back().frame);
+    for (const auto &kv : morphs) if (!kv.second.empty()) last = (std::max)(last, kv.second.back().frame);
+    if (!visibility.empty()) last = (std::max)(last, visibility.back().frame);
+    return last / 30.0;
+  }
 };
 template <class T> inline void SortKeys(std::vector<T> &v) {
   auto less = [](const T &a, const T &b) { return a.frame < b.frame; };
@@ -209,6 +207,9 @@ inline void Recount(MotionClip &c) {
   }
   for (auto &kv : c.ik)
     SortKeys(kv.second);
+  SortKeys(c.visibility);
+  if (!c.visibility.empty())
+    c.lastFrame = (std::max)(c.lastFrame, c.visibility.back().frame);
   SortKeys(c.cameras);
   if (!c.cameras.empty())
     c.lastFrame = (std::max)(c.lastFrame, c.cameras.back().frame);
@@ -246,8 +247,11 @@ inline MotionClip ReadVmd(Reader &r, const Decoder &decode) {
     throw std::runtime_error("Not a VMD 0002/file motion");
   c.model = r.fixed(old ? 10 : 20, decode);
   auto n = records(111, sizeof(BoneKey));
+  std::unordered_map<std::string, std::vector<BoneKey> *> boneTracks;
   for (uint32_t i = 0; i < n; i++) {
-    const auto &name = trackName(15);
+    auto raw = r.raw(15);
+    auto zero = raw.find('\0');
+    if (zero != raw.npos) raw.resize(zero);
     BoneKey k;
     k.frame = r.read<uint32_t>();
     k.position = r.vec();
@@ -258,18 +262,49 @@ inline MotionClip ReadVmd(Reader &r, const Decoder &decode) {
                      Clamp(uint8_t(curve[j + 4]) / 127.f, 0, 1),
                      Clamp(uint8_t(curve[j + 8]) / 127.f, 0, 1),
                      Clamp(uint8_t(curve[j + 12]) / 127.f, 0, 1)};
-    if (!name.empty())
-      c.bones[name].push_back(k);
+    auto bt = boneTracks.find(raw);
+    std::vector<BoneKey> *dest = nullptr;
+    if (bt != boneTracks.end()) {
+      dest = bt->second;
+    } else {
+      auto it = names.find(raw);
+      if (it == names.end()) {
+        if (names.size() >= 16384) throw std::runtime_error("VMD exceeds 16384 track names");
+        auto decoded = Name(decode(raw, 932));
+        it = names.emplace(raw, std::move(decoded)).first;
+      }
+      dest = it->second.empty() ? nullptr : &c.bones[it->second];
+      boneTracks.emplace(std::move(raw), dest);
+    }
+    if (dest)
+      dest->push_back(k);
   }
   if (r.remaining()) {
     n = records(23, sizeof(MorphKey));
+    std::unordered_map<std::string, std::vector<MorphKey> *> morphTracks;
     for (uint32_t i = 0; i < n; i++) {
-      const auto &name = trackName(15);
+      auto raw = r.raw(15);
+      auto zero = raw.find('\0');
+      if (zero != raw.npos) raw.resize(zero);
       MorphKey k;
       k.frame = r.read<uint32_t>();
       k.weight = Clamp(r.number(), 0, 1);
-      if (!name.empty())
-        c.morphs[name].push_back(k);
+      auto mt = morphTracks.find(raw);
+      std::vector<MorphKey> *dest = nullptr;
+      if (mt != morphTracks.end()) {
+        dest = mt->second;
+      } else {
+        auto it = names.find(raw);
+        if (it == names.end()) {
+          if (names.size() >= 16384) throw std::runtime_error("VMD exceeds 16384 track names");
+          auto decoded = Name(decode(raw, 932));
+          it = names.emplace(raw, std::move(decoded)).first;
+        }
+        dest = it->second.empty() ? nullptr : &c.morphs[it->second];
+        morphTracks.emplace(std::move(raw), dest);
+      }
+      if (dest)
+        dest->push_back(k);
     }
   }
   if (r.remaining()) {
@@ -309,10 +344,13 @@ inline MotionClip ReadVmd(Reader &r, const Decoder &decode) {
     r.skip(n * section.first);
   }
   if (r.remaining()) {
-    n = r.count(9, 1000000);
+    n = records(9, sizeof(VisibilityKey), 1000000);
+    c.visibility.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
       uint32_t f = r.read<uint32_t>();
-      r.read<uint8_t>();
+      auto visible = r.read<uint8_t>();
+      if (visible > 1) throw std::runtime_error("Invalid VMD model visibility");
+      c.visibility.push_back({f, visible != 0});
       auto m = records(21, sizeof(IkKey), 10000);
       for (uint32_t j = 0; j < m; j++) {
         const auto &name = trackName(20);
@@ -369,6 +407,10 @@ inline float SampleMorph(const std::vector<MorphKey> &keys, double frame) {
                         float((frame - a.frame) / double(b.frame - a.frame));
 }
 enum class IkMode { FollowMotion, ForceOn, ForceOff };
+inline bool SampleVisibility(const MotionClip &clip, double frame) {
+  const auto n = Upper(clip.visibility, frame);
+  return n ? clip.visibility[n - 1].visible : true;
+}
 inline bool SampleIk(const MotionClip &clip, const std::string &name,
                      double frame, IkMode mode = IkMode::FollowMotion) {
   if (mode != IkMode::FollowMotion)
@@ -379,15 +421,34 @@ inline bool SampleIk(const MotionClip &clip, const std::string &name,
   size_t n = Upper(it->second, frame);
   return n ? it->second[n - 1].enabled : true;
 }
-inline bool EyeBone(const std::string &n) {
-  return n == u8"両目" || n == u8"左目" || n == u8"右目";
+inline bool EyeBone(const std::string &name) {
+  const auto key=MotionBindingKey(name);
+  if(key==u8"両目"||key==u8"左目"||key==u8"右目"||key==u8"視線"||key==u8"視線先"||key==u8"視線ik")return true;
+  const std::string prefix=u8"視線ik親";
+  return key.compare(0,prefix.size(),prefix)==0 &&
+    std::all_of(key.begin()+prefix.size(),key.end(),[](char c){return c>='0'&&c<='9';});
 }
 inline void AppendFace(MotionClip &to, const MotionClip &from) {
   for (const auto &kv : from.morphs)
     to.morphs[kv.first] = kv.second;
-  for (const auto &kv : from.bones)
-    if (EyeBone(kv.first))
-      to.bones[kv.first] = kv.second;
+  // Keep the spelling already bound by the body clip, e.g. replace 左目
+  // when a subsequent VMD calls the same eye LeftEye. Don't collapse
+  // distinct authored tracks when either source has ambiguous aliases.
+  auto eyeNames=[](const MotionClip &clip) {
+    std::map<std::string,std::string> names;
+    auto add=[&](const auto &tracks){for(const auto &kv:tracks)if(EyeBone(kv.first)){
+      auto p=names.emplace(MotionBindingKey(kv.first),kv.first);
+      if(!p.second&&p.first->second!=kv.first)p.first->second.clear();
+    }};
+    add(clip.bones);add(clip.ik);return names;
+  };
+  const auto old=eyeNames(to),incoming=eyeNames(from);
+  auto append=[&](auto &dst,const auto &src){for(const auto &kv:src) {
+    auto key=MotionBindingKey(kv.first);auto add=incoming.find(key);if(add==incoming.end())continue;
+    auto prev=old.find(key);
+    dst[!add->second.empty()&&prev!=old.end()&&!prev->second.empty()?prev->second:kv.first]=kv.second;
+  }};
+  append(to.bones,from.bones);append(to.ik,from.ik);
   Recount(to);
 }
 enum class PlayState { Stopped, Playing, Paused };

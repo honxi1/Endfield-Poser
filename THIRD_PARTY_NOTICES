@@ -1,7 +1,17 @@
 Endfield Poser —— 第三方来源与许可声明
 =========================================
 
-本文件列出的内容均为**许可合规所需的署名**。本项目与下列作者 / 项目
+AwakenCore Poser · 项目维护与自有代码
+Copyright (c) 2026 honxi1
+
+自有宿主代码按 AGPL-3.0-only 提供，全文见 LICENSE。
+本次 Applepie 桌面版于 2026-12-30 更新构建、插件接口和本机交互。
+原有贡献和依赖各归其权利人。
+保留 White-NX 在 c0ab057 的分层覆盖窗口、配置和构建贡献，以及下文列出的上游来源。
+感谢 Hongxige 参与合并。完整贡献记录见版本历史。
+2026-12-26 核对并补充署名与许可文件。修改版应保留适用声明并标明修改和日期。
+
+本文件列出的第三方来源用于**许可合规与署名**。本项目与下列作者 / 项目
 **没有隶属、赞助或背书关系**，也不代表他们认可本项目。
 
 1) Sasye/EIEM（AGPL-3.0）
@@ -14,14 +24,18 @@ Endfield Poser —— 第三方来源与许可声明
    服装增强、补骨与资源打包（`src/cloth/`、`src/build/`、`assets/cloth/`）
    移植自该项目的 2bd3021；具体来源及修改范围见 `licenses/cloth-upstream.txt`。
    MMD 播放与生命周期修复移植自 OedoSoldier/Endfield-Poser（AGPL-3.0）；
-   保留各源码文件中的来源注释。
+   MMD 集成基线为提交 4e69260fe51bbbfb243a286e4b42cd312c129697（v0.5.108），保留各源码文件中的来源注释。
+   衣物兼容和批次回退取自 79ca612（v0.5.114）。覆盖层回读、PMX 解析和 IK 局部求值修复取自 4c1e046（v0.5.116）。
+   0.4.17 选取了该项目自集成基线至 4c1e0466714471f575b4390918accc8999c1a9bc 的 MMD 和衣物物理改动，
+   包括 3c7c89a 与 79ca612 的角色适配、b3367e7 的眼神轨道，以及 4c1e046 的播放和衣物修复。
+   此处已按本地多角色会话、游戏线程和 APH 接口改写。当前包不包含角色表情校准文件。
 
    **署名只为满足开源许可，不表示任何其他关系**：
      - 上游项目与本项目是相互独立的项目，其作者未参与本项目，也未对本项目作出任何认可或背书；
      - 本项目的代码、文档与发布包由本项目作者独立维护，**与上游项目及其作者无关**；
        相关的责任范围与免责条款见仓库 README 的《用户协议与免责声明》；
      - 本项目的使用条款、免责声明与内容合规要求**只约束本项目**，不代表也不适用于上游项目；
-     - 使用本项目遇到问题时**请不要联系上游项目的作者**，请通过本仓库 issue 或文末邮箱反馈。
+     - 使用本项目遇到问题时**请不要联系上游项目的作者**，请通过本仓库 issue 反馈。
 
    因为包含上述衍生内容，**本仓库整体按 AGPL-3.0 发布**（见 LICENSE）。
    修改这些文件时请保留文件头部的来源声明，并继续以 AGPL-3.0 分发。
@@ -42,14 +56,48 @@ Endfield Poser —— 第三方来源与许可声明
    衣物资源读取包含 EndfieldStudio 衍生代码；来源与 MIT 许可见 `licenses/EndfieldStudio.txt`。
 
    其中 imgui 与 MinHook 的源码/静态库取自上述上游仓库中的同版本副本（许可同上）。
-   各依赖的许可全文见 `deps/<name>/LICENSE*` 与 `licenses/`；发布包保留这些许可。
+   各依赖的许可全文见 `deps/<name>/LICENSE*` 与 `licenses/`，发布包保留这些许可。
+   nlohmann/json 3.11.3 单头文件标注 2013–2023 Niels Lohmann。保留版本许可
+   licenses/nlohmann-json.txt、随源目录的 nlohmann-json-vendor.txt 和
+   json-component-notices.txt 中的 Hedley、Grisu2、UTF-8 解码器及 Google Abseil
+   署名。Abseil 的 Apache 2.0 全文见同目录 Apache-2.0.txt。
+   Dear ImGui 内含的 stb 组件另见 licenses/stb.txt。
 
 4) 第二骨骼物理的角色骨骼表（GPL-3.0）
    https://github.com/Sp1cHless/Arknights-Endfield-Plugin-Secondary-bodyphysics
 
    内置角色骨骼名称与候选表参考该项目；来源、改动说明及许可全文见
-   `licenses/secondary-bodyphysics.txt`。可选外置协作构建的说明与补丁材料见
+   `licenses/secondary-bodyphysics.txt`。可选外置协作构建的来源见
    `integrations/sbm/`；内置物理增强无需另外安装该工具。
+libdeflate 1.24（MIT）
+--------------------
+https://github.com/ebiggers/libdeflate/tree/v1.24
+用于录制工作线程的 PNG 无损压缩，静态链接；许可全文见 licenses/libdeflate.txt。
 
-——
-完整免责声明、内容合规与行为约束见仓库 README.md。
+EFPoser desktop plugin for Applepie Manager:
+  Applepie SDK v0.2.3 (ABI 1.1), zonemodAE/ApplepieManager, AGPL-3.0.
+  https://github.com/zonemodAE/ApplepieManager/tree/a237d96936a3a184f70edb2cd20ba9e6ed30e91d/sdk
+  The eight SDK header hashes are recorded in tools/applepie/applepie-sdk.json.
+  The Manager runtime and VR project are not part of the EFPoser desktop update.
+
+
+AwakenCore, npc-runtime, Node.js and Three.js
+---------------------------------------------
+AwakenCore 0.3.0-dev.17 © 2026 honxi1, AGPL-3.0-only for original implementations.
+https://github.com/honxi1/AwakenCore/tree/v0.3.0-dev.17
+The Windows plugin uses the scene and interaction implementation in the
+bundled JavaScript sources. See engine/NOTICE.md, engine/ef-performance/NOTICE.md
+and engine/src/three-adapter/MOTION_NOTICES.md under plugin/poser-local
+(or solver/ in this source tag) for author and motion data attributions.
+The upstream MIT grants for npc-runtime contributors remain in force.
+See plugin/poser-local/LICENSE for the legacy Companion modules. The
+engine-solver.mjs entry point and EF adapter are part of the AGPL program.
+Node.js v24.14.0 x64 ships with runtime/LICENSE and Three.js 0.180.0
+with node_modules/three/LICENSE under plugin/poser-local. The runtime and
+Three.js remain under their respective terms. Sources and build inputs:
+https://nodejs.org/dist/v24.14.0/
+https://github.com/mrdoob/three.js/tree/r180
+
+角色拇指方向数据的来源见 resources/character-thumbs/README.md。
+角色参考来自茶叶味香皂的终末地 MMD 模型。保留原游戏及模型作者的权利。
+本版保留内嵌衣物适配数据与署名，不提供完整角色模型、独立 VR 插件或表情校准包。

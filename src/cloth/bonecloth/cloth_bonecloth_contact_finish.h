@@ -131,7 +131,7 @@ static void ClothFinishCaptureActors(bool reduce,const void *job,int *count,cons
     int batch,ClothInputJobHandle input,ClothInputJobHandle output,void *method,void *caller) {
   if(!ClothOnMainThread()||s_clothInputUpdateDepth!=1)return;
   for(unsigned actor=0;actor<ClothActorCount;++actor) {
-    const auto &view=s_clothFinishViews.values[actor];if(!view||!view->Ready())continue;
+    const auto *view=s_clothFinishViews.TryAt(actor);if(!view||!view->Ready())continue;
     ClothActorScope scope(actor);ClothFinishCaptureProtected(reduce,job,count,ref,batch,input,output,method,caller);
   }
 }
@@ -139,14 +139,14 @@ static ClothInputJobHandle *__fastcall ClothFinishEdge(ClothInputJobHandle *resu
     const eiem_cloth_finish::Ref *ref,int batch,const ClothInputJobHandle *dependency,void *method) {
   const auto input=dependency?*dependency:ClothInputJobHandle{};
   auto returned=s_clothFinishHooks.edge(result,job,count,ref,batch,dependency,method);
-  if(result)ClothFinishCaptureActors(false,job,count,ref,batch,input,*result,method,_ReturnAddress());
+  if(result)ClothFinishCaptureActors(false,job,count,ref,batch,input,*result,method,POSER_HOOK_CALLER());
   return returned;
 }
 static ClothInputJobHandle *__fastcall ClothFinishReduce(ClothInputJobHandle *result,eiem_cloth_finish::ReduceJob *job,int *count,
     const eiem_cloth_finish::Ref *ref,int batch,const ClothInputJobHandle *dependency,void *method) {
   const auto input=dependency?*dependency:ClothInputJobHandle{};
   auto returned=s_clothFinishHooks.reduce(result,job,count,ref,batch,dependency,method);
-  if(result)ClothFinishCaptureActors(true,job,count,ref,batch,input,*result,method,_ReturnAddress());
+  if(result)ClothFinishCaptureActors(true,job,count,ref,batch,input,*result,method,POSER_HOOK_CALLER());
   return returned;
 }
 static bool ClothFinishBind(void *self,ClothInputJobHandle dependency,eiem_cloth_finish::EdgeJob &e,eiem_cloth_finish::ReduceJob &r) {
@@ -178,13 +178,13 @@ static void ClothFinishDistanceActor(ClothInputJobHandle *result,void *self,Clot
 }
 static ClothInputJobHandle *__fastcall ClothFinishDistance(ClothInputJobHandle *result,void *self,
     const ClothInputJobHandle *dependency,void *method) {
-  auto caller=_ReturnAddress();const auto input=dependency?*dependency:ClothInputJobHandle{};
+  auto caller=POSER_HOOK_CALLER();const auto input=dependency?*dependency:ClothInputJobHandle{};
   auto returned=s_clothFinishHooks.distance(result,self,dependency,method);
   if(!result||!ClothOnMainThread()||s_clothInputUpdateDepth!=1)return returned;
   // Validate every actor against the same original dependency, but chain each
   // appended solver through the previous actor's output handle.
   for(unsigned actor=0;actor<ClothActorCount;++actor) {
-    const auto &view=s_clothFinishViews.values[actor];if(!view||!view->Ready())continue;
+    const auto *view=s_clothFinishViews.TryAt(actor);if(!view||!view->Ready())continue;
     ClothActorScope scope(actor);ClothFinishDistanceActor(result,self,input,caller);
   }
   return returned;

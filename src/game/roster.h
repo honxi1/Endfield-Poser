@@ -380,10 +380,17 @@ static void ScanSceneForCharactersNow() {
 // 把"编辑目标"切到列表里的第 idx 个角色：存旧角色状态 → 换目标 → 重建骨骼/从骨/形态 →
 // 恢复该角色自己的冻结状态（没冻过就保持游戏默认）。
 // 注意：只换"我们在编辑谁"，**不改变游戏自己操控的角色**（那个还是游戏说了算）。
-static void RosterSwitchEditTarget(int idx) { g_rosterSelectPending = idx; }
+static bool (*g_rosterCanSwitch)()=nullptr;
+static void RosterSwitchEditTarget(int idx) {
+  if(g_rosterCanSwitch&&!g_rosterCanSwitch())return;
+  g_rosterSelectPending = idx;
+}
 // 定义在 poser.cpp（要用小队接口）：按 animator 反查该角色真正的 Entity。
 static void *RosterFindEntityForAnimator(void *animator);
 static void RosterSwitchEditTargetNow(int idx) {
+  if(g_rosterCanSwitch&&!g_rosterCanSwitch()) {
+    Log("[ROSTER] editor switch skipped: active feature owns the target");return;
+  }
   if (idx < 0 || idx >= g_rosterCharCount) return;
   const RosterChar &e = g_rosterChars[idx];
   if (!UnityObjAlive(e.animator) || e.animator == g_charAnimator) return;
@@ -420,8 +427,8 @@ static void RosterService() {
 static void DrawRosterPanel() {
   if (!g_showRoster)
     return;
-  ImGui::SetNextWindowSize(poser_ui::Size(300, 260), ImGuiCond_FirstUseEver);
-  if (!ImGui::Begin(u8"\u89d2\u8272", &g_showRoster)) {
+  poser_ui::NextPanel(u8"角色", {10, 475}, {300, 260}, {260, 120}, g_resetPanelLayoutFrames > 0);
+  if (!ImGui::Begin(u8"\u89d2\u8272", &g_showRoster, g_pinPanels ? ImGuiWindowFlags_NoMove : 0)) {
     ImGui::End();
     return;
   }
@@ -444,8 +451,11 @@ static void DrawRosterPanel() {
     ImGui::SameLine();
     if (cur)
       ImGui::TextDisabled(u8"\uff08\u5f53\u524d\uff09");
-    else if (ImGui::SmallButton(u8"\u7f16\u8f91"))
-      RosterSwitchEditTarget(i);
+    else {
+      ImGui::BeginDisabled(g_rosterCanSwitch&&!g_rosterCanSwitch());
+      if(ImGui::SmallButton(u8"\u7f16\u8f91"))RosterSwitchEditTarget(i);
+      ImGui::EndDisabled();
+    }
     ImGui::PopID();
   }
   ImGui::End();
